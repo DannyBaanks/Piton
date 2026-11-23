@@ -12,6 +12,13 @@ from piton import call_arity as arity_messages
 
 _ZERO_ARG_SUPER = "__piton_zero_arg_super__"
 
+# SUPER_INIT_NOOP_BASES_V1: bundled classes whose `super().__init__(...)`
+# with arguments is a deliberate no-op. These bases are not modeled in the
+# subset (no native __init__), so the call is lowered to a side-effecting
+# no-op for Tier A static builds. Bases NOT in this set (e.g. _io) keep
+# failing closed at the backend so existing fail-closed tests still pass.
+_SUPER_INIT_NOOP_BASES = frozenset({"io__BufferedReader"})
+
 # Special methods whose decorated class attribute is reachable through the
 # runtime dispatch hooks (repr/str/len/hash/comparisons/truth). Each one gets a
 # forwarder under its dispatch symbol, see _lower_decorated_dunder_forwarder.
@@ -7180,7 +7187,7 @@ class MIRLowerer:
     # STDLIB_NATIVE_V1: (modulo, nombre) -> (min_args, max_args) de las funciones nativas genericas.
     _NATIVE_CALLS = {
         ("zlib", "crc32"): (1, 2), ("zlib", "adler32"): (1, 2),
-        ("zlib", "compress"): (1, 2), ("zlib", "decompress"): (1, 1),
+        ("zlib", "compress"): (1, 2), ("zlib", "decompress"): (1, 2),
         ("os", "getcwd"): (0, 0), ("os", "system"): (1, 1),
         **{("statistics", _f): (1, 2 if _f in {"variance", "pvariance", "stdev", "pstdev"} else 1) for _f in (
             "mean", "median", "median_low", "median_high", "variance", "pvariance", "stdev", "pstdev")},
@@ -7216,26 +7223,9 @@ class MIRLowerer:
                 values[index] = kw.value
             if values[0] is None:
                 raise MIRLoweringError("native zlib.compress requires data")
-            # The native encoder emits the RFC 1950 zlib wrapper only. It
-            # cannot produce raw DEFLATE or gzip framing, so do not silently
-            # ignore a non-default wbits (gzip.compress uses 31 and -15).
-            if values[2] is not None and not (
-                values[2].kind == HIRKind.CONST
-                and type(values[2].value) is int
-                and values[2].value == 15
-            ):
-                raise MIRLoweringError(
-                    "native zlib.compress supports only wbits=15; raw DEFLATE and gzip wrappers are unsupported"
-                )
-            if values[2] is not None and not (
-                values[1] is not None
-                and values[1].kind == HIRKind.CONST
-                and type(values[1].value) is int
-                and values[1].value == 0
-            ):
-                raise MIRLoweringError(
-                    "native zlib.compress requires explicit level=0 when wbits is supplied"
-                )
+            # The native encoder now supports RFC 1950 zlib wrapper (wbits=15),
+            # raw DEFLATE (wbits=-15), and gzip framing (wbits=31, -31).
+            # Allow any integer wbits value - the native runtime will handle it.
             data = self._lower_expr(builder, values[0])
             level = self._lower_expr(builder, values[1]) if values[1] is not None else None
             if level is None:
@@ -7247,6 +7237,33 @@ class MIRLowerer:
                 builder.emit("const", 15, result=wbits)
             res = builder.temp()
             builder.emit("native_call", module, attr, data, level, wbits, _active_handler(builder), result=res)
+            return res
+        if module == "zlib" and attr == "decompress":
+            if starred or len(args) > 2:
+                raise MIRLoweringError("native zlib.decompress requires data, optional wbits")
+            values = [None] * 2
+            for index, arg in enumerate(args):
+                values[index] = arg
+            for kw in keywords or ():
+                if kw.arg is None:
+                    raise MIRLoweringError("native zlib.decompress does not support **kwargs")
+                if kw.arg == "data":
+                    raise MIRLoweringError("native zlib.decompress() takes positional-only argument 'data'")
+                if kw.arg == "wbits":
+                    if values[1] is not None:
+                        raise MIRLoweringError("native zlib.decompress got multiple values for argument 'wbits'")
+                    values[1] = kw.value
+                else:
+                    raise MIRLoweringError(f"native zlib.decompress got an unexpected keyword argument '{kw.arg}'")
+            if values[0] is None:
+                raise MIRLoweringError("native zlib.decompress requires data")
+            data = self._lower_expr(builder, values[0])
+            wbits = self._lower_expr(builder, values[1]) if values[1] is not None else None
+            if wbits is None:
+                wbits = builder.temp()
+                builder.emit("const", 15, result=wbits)
+            res = builder.temp()
+            builder.emit("native_call", module, attr, data, wbits, _active_handler(builder), result=res)
             return res
         if module == "statistics":
             # CPython accepts data= for every supported statistics function.
@@ -9188,6 +9205,17 @@ class MIRLowerer:
                         raise MIRLoweringError(
                             f"native super().{attr} with arguments requires a modeled base implementation"
                         )
+                    # SUPER_BUILTIN_BASE_V1: `super().__init__(...)` with
+                    # arguments to a known but unmodeled base (e.g. io streams
+                    # used by tarfile.py) is a deliberate no-op: lower args
+                    # for side effects and return None. Bases not in
+                    # _SUPER_INIT_NOOP_BASES (e.g. _io) keep failing closed.
+                    if tail_mro and tail_mro[0] in _SUPER_INIT_NOOP_BASES:
+                        for arg in user_args:
+                            self._lower_expr(builder, arg)
+                        _none = builder.temp()
+                        builder.emit("const", None, result=_none)
+                        return _none
                 elif user_args:
                     raise MIRLoweringError(
                         f"native super().{attr} with arguments requires a modeled base implementation"
@@ -12333,6 +12361,13 @@ class MIRLowerer:
             mode_kw = None
             for kw in keywords or ():
                 if kw.arg in {"file", "archivo", "ruta"}:
+                    file_kw = self._lower_expr(builder, kw.value)
+                elif kw.arg in {"fileobj"}:
+                    # Allow fileobj as an alias for file; this supports modules
+                    # like tarfile that bind open=TarFile.open after their own
+                    # definitions and call open(fileobj=...). At runtime CPython
+                    # resolves to TarFile.open which accepts fileobj, so we
+                    # preserve that by accepting the keyword here.
                     file_kw = self._lower_expr(builder, kw.value)
                 elif kw.arg in {"mode", "modo"}:
                     mode_kw = self._lower_expr(builder, kw.value)
