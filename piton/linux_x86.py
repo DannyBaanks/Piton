@@ -7263,7 +7263,7 @@ static long piton_zlib_decompress(PitonSlot d,PitonSlot wbits){
   z_stream stream;piton_memzero(&stream,sizeof(stream));
   long wb=wbits.kind==PK_NONE?15:(wbits.kind==PK_BOOL?(wbits.bits?1:0):wbits.bits);
   if(wbits.kind!=PK_NONE&&wbits.kind!=PK_INT&&wbits.kind!=PK_BOOL){piton_raise_set("TypeError","wbits must be an integer");return 0;}
-  int rc=inflateInit2(&stream,wb);if(rc!=Z_OK){inflateEnd(&stream);piton_raise_set("error","system zlib initialization failed");return 0;}
+  int rc=inflateInit2(&stream,wb);if(rc!=Z_OK){inflateEnd(&stream);piton_raise_set("error","Error -2 while preparing to decompress data: inconsistent stream state");return 0;}
   PitonZlibOutput out={0,0,0};
   stream.next_in=(Bytef*)p;stream.avail_in=(uInt)(n>(long)UINT_MAX?UINT_MAX:n);
   for(;;){

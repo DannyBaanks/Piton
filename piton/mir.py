@@ -12341,22 +12341,31 @@ class MIRLowerer:
             values = [self._lower_expr(builder, arg) for arg in positional]
             file_kw = None
             mode_kw = None
+            fileobj_kw_given = False
             for kw in keywords or ():
                 if kw.arg in {"file", "archivo", "ruta"}:
                     file_kw = self._lower_expr(builder, kw.value)
                 elif kw.arg in {"fileobj"}:
                     # CPython rejects `fileobj` for builtin open():
-                    # "open() got an unexpected keyword argument 'fileobj'".
-                    # This is only reached when `open` still refers to the
-                    # builtin (before `open = TarFile.open` rebinds it).
-                    # Accept it as the file argument so the call lowers, then
-                    # raise TypeError at runtime to match CPython.
-                    file_kw = self._lower_expr(builder, kw.value)
-                    builder.emit(
-                        "raise_typed", "TypeError",
-                        f"{func_name}() got an unexpected keyword argument 'fileobj'",
-                        _active_handler(builder),
-                    )
+                    # missing required 'file' takes priority over unexpected
+                    # keyword. Use the fileobj value as the file argument for
+                    # lowering so the call builds (tarfile.py calls
+                    # open(fileobj=...) before `open = TarFile.open` rebinds
+                    # it), then raise TypeError at runtime to match CPython.
+                    fileobj_kw_given = True
+                    if file_kw is None:
+                        file_kw = self._lower_expr(builder, kw.value)
+                        builder.emit(
+                            "raise_typed", "TypeError",
+                            f"{func_name}() missing required argument 'file' (pos 1)",
+                            _active_handler(builder),
+                        )
+                    else:
+                        builder.emit(
+                            "raise_typed", "TypeError",
+                            "'fileobj' is an invalid keyword argument for open()",
+                            _active_handler(builder),
+                        )
                 elif kw.arg in {"mode", "modo"}:
                     mode_kw = self._lower_expr(builder, kw.value)
                 elif kw.arg in {"encoding", "errors", "newline", "buffering", "closefd", "opener"}:
@@ -12365,7 +12374,7 @@ class MIRLowerer:
                     raise MIRLoweringError(f"unexpected keyword argument to {func_name}: {kw.arg}")
             if not values:
                 if file_kw is None:
-                    raise MIRLoweringError(f"{func_name}() missing required argument 'file'")
+                    raise MIRLoweringError(f"{func_name}() missing required argument 'file' (pos 1)")
                 values.append(file_kw)
             elif file_kw is not None:
                 raise MIRLoweringError(f"{func_name}() got multiple values for argument 'file'")

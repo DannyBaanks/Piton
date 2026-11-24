@@ -117,17 +117,20 @@ class ZlibWbitsParity(unittest.TestCase):
         _assert_equiv(self, source)
 
 
-class SuperInitIoParity(unittest.TestCase):
+class SuperInitIoBuildWorkaround(unittest.TestCase):
     """super().__init__(...) with io stream bases (tarfile-like pattern).
-    Modeled as a no-op for unmodeled bundled bases; CPython initializes
-    the stream, so runtime output diverges. These are Tier A static-build
-    targets — the build must succeed; runtime parity is a known residual.
+    BUILD WORKAROUND (not runtime parity): super().__init__(fileobj)
+    against io.BufferedReader resolves to the honest __init__(self, fileobj)
+    stub added to io.piton, which only executes `pasar`. Objects remain
+    uninitialized at runtime, so output diverges from CPython. These tests
+    only assert the build succeeds (tarfile.py needs it); runtime parity
+    is a known residual.
     """
 
-    def test_super_init_bufferedreader_noop_builds(self):
+    def test_super_init_bufferedreader_build_workaround(self):
         """super().__init__(source) against io.BufferedReader must build.
-        Runtime diverges from CPython (no-op vs real init), but the build
-        must not fail closed — that is what tarfile.py needs."""
+        Runtime diverges from CPython (stub no-op vs real init), but the
+        build must not fail closed — that is what tarfile.py needs."""
         result = compare_native_to_cpython(
             "desde io importar BufferedReader\n"
             "clase Reader(BufferedReader):\n"
@@ -140,8 +143,9 @@ class SuperInitIoParity(unittest.TestCase):
         self.assertEqual(result.native.returncode, 0)
         self.assertEqual(result.native.stdout, b"built\n")
 
-    def test_super_init_io_bufferedreader_with_argument(self):
-        """super().__init__(fileobj) pattern used by tarfile.ExFileObject."""
+    def test_super_init_bufferedreader_with_argument_build_workaround(self):
+        """super().__init__(fileobj) pattern used by tarfile.ExFileObject.
+        Build workaround only; objects remain uninitialized at runtime."""
         result = compare_native_to_cpython(
             "desde io importar BufferedReader\n"
             "clase ExFile(BufferedReader):\n"
