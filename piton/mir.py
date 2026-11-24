@@ -12353,7 +12353,12 @@ class MIRLowerer:
                     # open(fileobj=...) before `open = TarFile.open` rebinds
                     # it), then raise TypeError at runtime to match CPython.
                     fileobj_kw_given = True
-                    if file_kw is None:
+                    if not values and file_kw is None:
+                        # No positional file provided: use fileobj value so the
+                        # missing-argument check passes at build time, but raise
+                        # missing-file at runtime to match CPython:
+                        #   open(fileobj='x') -> "missing required argument
+                        #   'file' (pos 1)"
                         file_kw = self._lower_expr(builder, kw.value)
                         builder.emit(
                             "raise_typed", "TypeError",
@@ -12361,6 +12366,10 @@ class MIRLowerer:
                             _active_handler(builder),
                         )
                     else:
+                        # file provided positionally or as 'file' kwarg;
+                        # fileobj is an invalid keyword at runtime:
+                        #   open('x', fileobj='y') ->
+                        #   "'fileobj' is an invalid keyword argument for open()"
                         builder.emit(
                             "raise_typed", "TypeError",
                             "'fileobj' is an invalid keyword argument for open()",

@@ -157,5 +157,27 @@ class SuperInitIoBuildWorkaround(unittest.TestCase):
         self.assertEqual(result.native.stdout, b"ok\n")
 
 
+class OpenFileobjParity(unittest.TestCase):
+    """open(fileobj=...) builtin must match CPython's runtime TypeError.
+    tarfile.py calls open(fileobj=...) before `open = TarFile.open` rebinds
+    the builtin, so these must lower successfully and raise at runtime."""
+
+    def test_open_positional_file_and_fileobj_kwarg(self):
+        """open('x', fileobj='y') -> TypeError 'fileobj' is an invalid keyword argument."""
+        result = compare_native_to_cpython(
+            "imprimir(open('x', fileobj='y'))\n"
+        )
+        self.assertEqual(result.native.returncode, result.oracle.returncode)
+        self.assertEqual(result.native.stdout, result.oracle.stdout)
+
+    def test_open_fileobj_only(self):
+        """open(fileobj='x') -> TypeError missing required argument 'file' (pos 1)."""
+        result = compare_native_to_cpython(
+            "imprimir(open(fileobj='x'))\n"
+        )
+        self.assertEqual(result.native.returncode, result.oracle.returncode)
+        self.assertEqual(result.native.stdout, result.oracle.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
