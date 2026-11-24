@@ -7240,7 +7240,7 @@ static long piton_zlib_compress(PitonSlot d,PitonSlot level,PitonSlot wbits){
   if(lev < -1 || lev > 9){piton_raise_set("ValueError","level must be between -1 and 9");return 0;}
   long wb=wbits.kind==PK_NONE?15:(wbits.kind==PK_BOOL?(wbits.bits?1:0):wbits.bits);
   if(wbits.kind!=PK_NONE&&wbits.kind!=PK_INT&&wbits.kind!=PK_BOOL){piton_raise_set("TypeError","wbits must be an integer");return 0;}
-  if(wb!=15&&wb!=-15&&wb!=31){piton_raise_set("ValueError","native zlib.compress supports only wbits=15, -15, or 31");return 0;}
+  if(wb!=15&&wb!=-15&&wb!=31){piton_raise_set("error","Bad compression level");return 0;}
   if(!piton_zlib_init_tls()){piton_raise_set("RuntimeError","cannot initialize zlib runtime thread state");return 0;}
   z_stream stream;piton_memzero(&stream,sizeof(stream));
   int rc=deflateInit2(&stream,(int)lev,Z_DEFLATED,wb,8,Z_DEFAULT_STRATEGY);
@@ -7263,7 +7263,7 @@ static long piton_zlib_decompress(PitonSlot d,PitonSlot wbits){
   z_stream stream;piton_memzero(&stream,sizeof(stream));
   long wb=wbits.kind==PK_NONE?15:(wbits.kind==PK_BOOL?(wbits.bits?1:0):wbits.bits);
   if(wbits.kind!=PK_NONE&&wbits.kind!=PK_INT&&wbits.kind!=PK_BOOL){piton_raise_set("TypeError","wbits must be an integer");return 0;}
-  int rc=inflateInit2(&stream,wb);if(rc!=Z_OK){piton_raise_set("RuntimeError","system zlib initialization failed");return 0;}
+  int rc=inflateInit2(&stream,wb);if(rc!=Z_OK){inflateEnd(&stream);piton_raise_set("error","system zlib initialization failed");return 0;}
   PitonZlibOutput out={0,0,0};
   stream.next_in=(Bytef*)p;stream.avail_in=(uInt)(n>(long)UINT_MAX?UINT_MAX:n);
   for(;;){
@@ -7273,9 +7273,9 @@ static long piton_zlib_decompress(PitonSlot d,PitonSlot wbits){
     uLong before_in=stream.total_in,before_out=stream.total_out;
     rc=inflate(&stream,Z_NO_FLUSH);out.length=(long)stream.total_out;
     if(rc==Z_STREAM_END)break;
-    if(rc!=Z_OK&&rc!=Z_BUF_ERROR){inflateEnd(&stream);piton_raise_set("ValueError","invalid zlib stream");return 0;}
+    if(rc!=Z_OK&&rc!=Z_BUF_ERROR){inflateEnd(&stream);piton_raise_set("error","invalid zlib stream");return 0;}
     if(stream.avail_in==0&&stream.total_in<(uLong)n){long left=n-(long)stream.total_in;stream.next_in=(Bytef*)(p+stream.total_in);stream.avail_in=(uInt)(left>(long)UINT_MAX?UINT_MAX:left);}
-    if(stream.total_in==before_in&&stream.total_out==before_out){inflateEnd(&stream);piton_raise_set("ValueError","invalid zlib stream");return 0;}
+    if(stream.total_in==before_in&&stream.total_out==before_out){inflateEnd(&stream);piton_raise_set("error","invalid zlib stream");return 0;}
   }
   inflateEnd(&stream);return(long)piton_bytes_new(out.length,out.data);
 }

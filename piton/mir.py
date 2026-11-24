@@ -12,13 +12,6 @@ from piton import call_arity as arity_messages
 
 _ZERO_ARG_SUPER = "__piton_zero_arg_super__"
 
-# SUPER_INIT_NOOP_BASES_V1: bundled classes whose `super().__init__(...)`
-# with arguments is a deliberate no-op. These bases are not modeled in the
-# subset (no native __init__), so the call is lowered to a side-effecting
-# no-op for Tier A static builds. Bases NOT in this set (e.g. _io) keep
-# failing closed at the backend so existing fail-closed tests still pass.
-_SUPER_INIT_NOOP_BASES = frozenset({"io__BufferedReader"})
-
 # Special methods whose decorated class attribute is reachable through the
 # runtime dispatch hooks (repr/str/len/hash/comparisons/truth). Each one gets a
 # forwarder under its dispatch symbol, see _lower_decorated_dunder_forwarder.
@@ -9205,17 +9198,6 @@ class MIRLowerer:
                         raise MIRLoweringError(
                             f"native super().{attr} with arguments requires a modeled base implementation"
                         )
-                    # SUPER_BUILTIN_BASE_V1: `super().__init__(...)` with
-                    # arguments to a known but unmodeled base (e.g. io streams
-                    # used by tarfile.py) is a deliberate no-op: lower args
-                    # for side effects and return None. Bases not in
-                    # _SUPER_INIT_NOOP_BASES (e.g. _io) keep failing closed.
-                    if tail_mro and tail_mro[0] in _SUPER_INIT_NOOP_BASES:
-                        for arg in user_args:
-                            self._lower_expr(builder, arg)
-                        _none = builder.temp()
-                        builder.emit("const", None, result=_none)
-                        return _none
                 elif user_args:
                     raise MIRLoweringError(
                         f"native super().{attr} with arguments requires a modeled base implementation"
@@ -12363,12 +12345,18 @@ class MIRLowerer:
                 if kw.arg in {"file", "archivo", "ruta"}:
                     file_kw = self._lower_expr(builder, kw.value)
                 elif kw.arg in {"fileobj"}:
-                    # Allow fileobj as an alias for file; this supports modules
-                    # like tarfile that bind open=TarFile.open after their own
-                    # definitions and call open(fileobj=...). At runtime CPython
-                    # resolves to TarFile.open which accepts fileobj, so we
-                    # preserve that by accepting the keyword here.
+                    # CPython rejects `fileobj` for builtin open():
+                    # "open() got an unexpected keyword argument 'fileobj'".
+                    # This is only reached when `open` still refers to the
+                    # builtin (before `open = TarFile.open` rebinds it).
+                    # Accept it as the file argument so the call lowers, then
+                    # raise TypeError at runtime to match CPython.
                     file_kw = self._lower_expr(builder, kw.value)
+                    builder.emit(
+                        "raise_typed", "TypeError",
+                        f"{func_name}() got an unexpected keyword argument 'fileobj'",
+                        _active_handler(builder),
+                    )
                 elif kw.arg in {"mode", "modo"}:
                     mode_kw = self._lower_expr(builder, kw.value)
                 elif kw.arg in {"encoding", "errors", "newline", "buffering", "closefd", "opener"}:
