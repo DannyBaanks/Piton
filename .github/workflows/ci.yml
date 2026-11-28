@@ -51,8 +51,9 @@ jobs:
   test-windows:
     runs-on: windows-latest
     # Un compilador en bucle (o un binario nativo colgado) no debe quemar
-    # seis horas de runner: el job tarda ~22 min en verde, 60 min es holgura.
-    timeout-minutes: 60
+    # seis horas de runner: el job tarda ~1h30m en verde (main 2026-11-28),
+    # 120 min es holgura.
+    timeout-minutes: 120
     strategy:
       matrix:
         python-version: ['3.12']
