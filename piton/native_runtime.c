@@ -4190,9 +4190,9 @@ int64_t piton_slot_attr(int64_t v, int64_t which, const char *attr) {
  * (NULL tables = no user globals / no class attribute names). */
 static const char **g_piton_dir_globals = NULL;   /* NULL-terminated module-level names */
 static const char **g_piton_dir_class_names = NULL; /* class_name per entry, NULL-terminated */
-static const char *const *g_piton_dir_class_attrs = NULL; /* parallel: attr name array per class */
+static const char *const *const *g_piton_dir_class_attrs = NULL; /* parallel: attr name array per class */
 
-void piton_dir_set_sources(const char **globals, const char **class_names, const char *const *class_attrs) {
+void piton_dir_set_sources(const char **globals, const char **class_names, const char *const *const *class_attrs) {
     g_piton_dir_globals = globals;
     g_piton_dir_class_names = class_names;
     g_piton_dir_class_attrs = class_attrs;
@@ -4234,7 +4234,8 @@ static void piton_dir_add_class_source_attrs(const char **names, int64_t *count,
     if (!class_name || !g_piton_dir_class_names || !g_piton_dir_class_attrs) return;
     for (int64_t i = 0; g_piton_dir_class_names[i]; ++i) {
         if (strcmp(g_piton_dir_class_names[i], class_name) != 0) continue;
-        piton_dir_add_many(names, count, &g_piton_dir_class_attrs[i]);
+        if (g_piton_dir_class_attrs[i])
+            piton_dir_add_many(names, count, g_piton_dir_class_attrs[i]);
         return;
     }
 }
