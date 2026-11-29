@@ -147,7 +147,9 @@ class CliAndCorpusTests(unittest.TestCase):
             self.assertIn("PITON_NATIVE_BUILD = PASS", resultado.stdout)
             self.assertTrue(salida.is_file())
             ejecucion = subprocess.run([str(salida)], capture_output=True, check=False)
-            self.assertEqual((ejecucion.returncode, ejecucion.stdout, ejecucion.stderr), (0, b"Hola, mundo\r\n", b""))
+            # STDOUT_BINARY_V1: el main Win64 pone fd 1 en _O_BINARY, asi que
+            # printf emite LF (mismo bytes que el oraculo), no CRLF de consola.
+            self.assertEqual((ejecucion.returncode, ejecucion.stdout, ejecucion.stderr), (0, b"Hola, mundo\n", b""))
 
     @unittest.skipIf(not sys.platform.startswith("linux"), "Linux ELF build requires a Linux host")
     def test_compilar_linux_genera_elf(self) -> None:
