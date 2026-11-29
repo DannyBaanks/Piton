@@ -51,8 +51,8 @@ jobs:
   test-windows:
     runs-on: windows-latest
     # Un compilador en bucle (o un binario nativo colgado) no debe quemar
-    # seis horas de runner: la suite completa tarda ~2 h, 180 min da margen.
-    timeout-minutes: 180
+    # seis horas de runner: la suite completa tarda ~4 h, 300 min da margen.
+    timeout-minutes: 300
     strategy:
       matrix:
         python-version: ['3.12']
