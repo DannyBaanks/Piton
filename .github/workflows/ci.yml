@@ -50,6 +50,9 @@ jobs:
 
   test-windows:
     runs-on: windows-latest
+    # Un compilador en bucle (o un binario nativo colgado) no debe quemar
+    # seis horas de runner: la suite completa tarda ~4 h, 300 min da margen.
+    timeout-minutes: 300
     strategy:
       matrix:
         python-version: ['3.12']
@@ -72,7 +75,10 @@ jobs:
 
     - name: Run tests (Windows)
       run: |
-        pi test tests/ -v --tb=short --ignore=tests/test_windows_validate.py
+        # NATIVE_RUN_TIMEOUT_V1: un programa nativo en bucle colgaba el job
+        # entero (5 h sin decir cual). 900 s por test convierte el cuelgue en
+        # un fallo con nombre; el harness ademas corta a los 120 s.
+        python -m pytest tests/ -v --tb=short --ignore=tests/test_windows_validate.py --durations=25 --timeout=900 --timeout-method=thread
 
     - name: Verify CPython oracle
       run: |

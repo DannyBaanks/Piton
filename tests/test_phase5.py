@@ -14,7 +14,7 @@ from piton.parser import parse
 from piton.lower import lower_cst_to_hir
 from piton.mir import MIRLowerer
 
-# This module is the Windows PE backend suite (NASM + MinGW, CRLF stdout).
+# This module is the Windows PE backend suite (NASM + MinGW, LF stdout after STDOUT_BINARY_V1).
 # The Linux host is covered by tests/test_phase10_linux.py; skip here otherwise.
 import pytest
 
@@ -23,6 +23,18 @@ if not sys.platform.startswith("win32"):
         "tests/test_phase5.py exercises the Windows PE backend; see test_phase10_linux.py",
         allow_module_level=True,
     )
+
+
+def _oracle_stdout(completed: subprocess.CompletedProcess) -> bytes:
+    """ORACLE_LF_V1 (mismo criterio que piton.native_differential).
+
+    En Windows CPython escribe CRLF en modo texto cuando stdout es un pipe; el
+    oraculo de paridad es el de Linux (LF) y el PE nativo emite LF desde
+    STDOUT_BINARY_V1, asi que el oraculo se normaliza antes de comparar.
+    """
+    if sys.platform == "win32":
+        return completed.stdout.replace(b"\r\n", b"\n")
+    return completed.stdout
 
 
 class Phase5Gates(unittest.TestCase):
@@ -35,16 +47,16 @@ class Phase5Gates(unittest.TestCase):
 
     def test_x86_hello_and_no_python_dependency(self):
         output, image = self.build_run('imprimir("hola")\n')
-        self.assertEqual(output, "hola\r\n")
+        self.assertEqual(output, "hola\n")
         self.assertNotIn(b"python", image.lower())
 
     def test_x86_arithmetic_and_branch(self):
         output, _ = self.build_run("x = 2\nsi x > 1:\n    imprimir(x + 3)\n")
-        self.assertEqual(output, "5\r\n")
+        self.assertEqual(output, "5\n")
 
     def test_x86_function(self):
         output, _ = self.build_run("funcion doble(x):\n    devolver x * 2\nimprimir(doble(4))\n")
-        self.assertEqual(output, "8\r\n")
+        self.assertEqual(output, "8\n")
 
     def test_x86_loop(self):
         output, _ = self.build_run(
@@ -53,7 +65,7 @@ class Phase5Gates(unittest.TestCase):
             "    imprimir(i)\n"
             "    i = i + 1\n"
         )
-        self.assertEqual(output, "0\r\n1\r\n2\r\n")
+        self.assertEqual(output, "0\n1\n2\n")
 
     def test_x86_bool_none_and_string_comparison(self):
         output, _ = self.build_run(
@@ -62,7 +74,7 @@ class Phase5Gates(unittest.TestCase):
             "imprimir(Nada)\n"
             'imprimir("a" < "b")\n'
         )
-        self.assertEqual(output, "True\r\nFalse\r\nNone\r\nTrue\r\n")
+        self.assertEqual(output, "True\nFalse\nNone\nTrue\n")
 
     def test_x86_floor_division_and_modulo_match_python(self):
         output, _ = self.build_run(
@@ -71,7 +83,7 @@ class Phase5Gates(unittest.TestCase):
             "imprimir(7 // -3)\n"
             "imprimir(7 % -3)\n"
         )
-        self.assertEqual(output, "-3\r\n2\r\n-3\r\n-2\r\n")
+        self.assertEqual(output, "-3\n2\n-3\n-2\n")
 
     def test_x86_true_division_matches_cpython(self):
         # TRUEDIV_V1: int / int used to be rejected fail-closed ("native true
@@ -1274,7 +1286,7 @@ class Phase5Gates(unittest.TestCase):
             )
             executable = compile_native_files(entry, root / "program.exe")
             completed = subprocess.run([str(executable)], capture_output=True, check=False)
-            self.assertEqual((completed.returncode, completed.stdout, completed.stderr), (0, b"12\r\n", b""))
+            self.assertEqual((completed.returncode, completed.stdout, completed.stderr), (0, b"12\n", b""))
 
     def test_x86_multifile_missing_module_fails_closed(self):
         with tempfile.TemporaryDirectory(prefix="piton-multifile-") as directory:
@@ -1296,7 +1308,7 @@ class Phase5Gates(unittest.TestCase):
             )
             executable = compile_native_files(entry, root / "program.exe")
             completed = subprocess.run([str(executable)], capture_output=True, check=False)
-            self.assertEqual((completed.returncode, completed.stdout), (0, b"49\r\n"))
+            self.assertEqual((completed.returncode, completed.stdout), (0, b"49\n"))
 
     def test_x86_from_import_multiple_functions(self):
         with tempfile.TemporaryDirectory(prefix="piton-fromimport-") as directory:
@@ -1313,7 +1325,7 @@ class Phase5Gates(unittest.TestCase):
             )
             executable = compile_native_files(entry, root / "program.exe")
             completed = subprocess.run([str(executable)], capture_output=True, check=False)
-            self.assertEqual((completed.returncode, completed.stdout), (0, b"13\r\n7\r\n"))
+            self.assertEqual((completed.returncode, completed.stdout), (0, b"13\n7\n"))
 
     def test_x86_from_import_missing_module_fails_closed(self):
         with tempfile.TemporaryDirectory(prefix="piton-fromimport-") as directory:
@@ -1347,7 +1359,7 @@ class Phase5Gates(unittest.TestCase):
             )
             executable = compile_native_files(entry, root / "program.exe")
             completed = subprocess.run([str(executable)], capture_output=True, check=False)
-            self.assertEqual((completed.returncode, completed.stdout), (0, b"10\r\n15\r\n"))
+            self.assertEqual((completed.returncode, completed.stdout), (0, b"10\n15\n"))
 
     def _assert_package_equiv(self, package_init, submodules, main):
         with tempfile.TemporaryDirectory(prefix="piton-package-") as directory:
@@ -1372,7 +1384,7 @@ class Phase5Gates(unittest.TestCase):
             oracle_run = subprocess.run([sys.executable, str(main_py)], capture_output=True, check=False)
             self.assertEqual(
                 (native_run.returncode, native_run.stdout),
-                (oracle_run.returncode, oracle_run.stdout),
+                (oracle_run.returncode, _oracle_stdout(oracle_run)),
                 native_run.stderr,
             )
 
@@ -1389,7 +1401,7 @@ class Phase5Gates(unittest.TestCase):
             oracle_run = subprocess.run([sys.executable, str(root / "main.py")], capture_output=True, check=False)
             self.assertEqual(
                 (native_run.returncode, native_run.stdout),
-                (oracle_run.returncode, oracle_run.stdout),
+                (oracle_run.returncode, _oracle_stdout(oracle_run)),
                 native_run.stderr,
             )
 
@@ -1483,7 +1495,7 @@ class Phase5Gates(unittest.TestCase):
             oracle_run = subprocess.run([sys.executable, str(main_py)], capture_output=True, check=False)
             self.assertEqual(
                 (native_run.returncode, native_run.stdout),
-                (oracle_run.returncode, oracle_run.stdout),
+                (oracle_run.returncode, _oracle_stdout(oracle_run)),
                 native_run.stderr,
             )
 
@@ -1576,7 +1588,7 @@ class Phase5Gates(unittest.TestCase):
             oracle_run = subprocess.run([sys.executable, str(main_py)], capture_output=True, check=False)
             self.assertEqual(
                 (native_run.returncode, native_run.stdout),
-                (oracle_run.returncode, oracle_run.stdout),
+                (oracle_run.returncode, _oracle_stdout(oracle_run)),
                 native_run.stderr,
             )
 
@@ -1610,7 +1622,7 @@ class Phase5Gates(unittest.TestCase):
             oracle_run = subprocess.run([sys.executable, str(main_py)], capture_output=True, check=False)
             self.assertEqual(
                 (native_run.returncode, native_run.stdout),
-                (oracle_run.returncode, oracle_run.stdout),
+                (oracle_run.returncode, _oracle_stdout(oracle_run)),
                 native_run.stderr,
             )
 
@@ -1747,7 +1759,7 @@ class Phase5Gates(unittest.TestCase):
             oracle_run = subprocess.run([sys.executable, str(main_py)], capture_output=True, check=False)
             self.assertEqual(
                 (native_run.returncode, native_run.stdout),
-                (oracle_run.returncode, oracle_run.stdout),
+                (oracle_run.returncode, _oracle_stdout(oracle_run)),
                 native_run.stderr,
             )
 
@@ -2203,7 +2215,7 @@ class Phase5Gates(unittest.TestCase):
             executable = compile_native(source, Path(directory) / "program.exe")
             completed = subprocess.run([str(executable)], capture_output=True, check=False)
             self.assertEqual(completed.returncode, 0, completed.stderr.decode(errors="replace"))
-            self.assertEqual(completed.stdout, b"1\r\n")
+            self.assertEqual(completed.stdout, b"1\n")
 
     def test_x86_task_gather_non_task_fails_closed(self):
         source = (
@@ -2261,7 +2273,7 @@ class Phase5Gates(unittest.TestCase):
             executable = compile_native(source, Path(directory) / "program.exe")
             completed = subprocess.run([str(executable)], capture_output=True, check=False)
             self.assertEqual(completed.returncode, 0, completed.stderr.decode(errors="replace"))
-            self.assertEqual(completed.stdout.decode(errors="replace"), "[1, 2]\r\n")
+            self.assertEqual(completed.stdout.decode(errors="replace"), "[1, 2]\n")
 
     def test_x86_bigint_arithmetic(self):
         source = "imprimir(1180591620717411303424 + 1)\n"
@@ -3231,8 +3243,8 @@ class Phase5Gates(unittest.TestCase):
         )
         self.assertEqual(
             output,
-            "int-invalido ValueError atrapado\r\n"
-            "float-invalido ValueError atrapado\r\n",
+            "int-invalido ValueError atrapado\n"
+            "float-invalido ValueError atrapado\n",
         )
 
     def test_x86_builtins_core_v2_fail_closed_catchable(self):
@@ -3262,10 +3274,10 @@ class Phase5Gates(unittest.TestCase):
         )
         self.assertEqual(
             output,
-            "ord-vacio TypeError atrapado\r\n"
-            "chr-rango ValueError atrapado\r\n"
-            "pow-neg fail-closed atrapado\r\n"
-            "ord-multichar TypeError atrapado\r\n",
+            "ord-vacio TypeError atrapado\n"
+            "chr-rango ValueError atrapado\n"
+            "pow-neg fail-closed atrapado\n"
+            "ord-multichar TypeError atrapado\n",
         )
 
     def test_x86_type_int(self):
@@ -3771,7 +3783,7 @@ class Phase5Gates(unittest.TestCase):
             )
             executable = compile_native_files(entry, root / "program.exe")
             completed = subprocess.run([str(executable)], capture_output=True, check=False)
-            self.assertEqual((completed.returncode, completed.stdout, completed.stderr), (0, b"12\r\n", b""))
+            self.assertEqual((completed.returncode, completed.stdout, completed.stderr), (0, b"12\n", b""))
 
     def test_x86_multifile_missing_module_fails_closed(self):
         with tempfile.TemporaryDirectory(prefix="piton-multifile-") as directory:
@@ -3793,7 +3805,7 @@ class Phase5Gates(unittest.TestCase):
             )
             executable = compile_native_files(entry, root / "program.exe")
             completed = subprocess.run([str(executable)], capture_output=True, check=False)
-            self.assertEqual((completed.returncode, completed.stdout), (0, b"49\r\n"))
+            self.assertEqual((completed.returncode, completed.stdout), (0, b"49\n"))
 
     def test_x86_from_import_multiple_functions(self):
         with tempfile.TemporaryDirectory(prefix="piton-fromimport-") as directory:
@@ -3810,7 +3822,7 @@ class Phase5Gates(unittest.TestCase):
             )
             executable = compile_native_files(entry, root / "program.exe")
             completed = subprocess.run([str(executable)], capture_output=True, check=False)
-            self.assertEqual((completed.returncode, completed.stdout), (0, b"13\r\n7\r\n"))
+            self.assertEqual((completed.returncode, completed.stdout), (0, b"13\n7\n"))
 
     def test_x86_from_import_missing_module_fails_closed(self):
         with tempfile.TemporaryDirectory(prefix="piton-fromimport-") as directory:
@@ -3844,7 +3856,7 @@ class Phase5Gates(unittest.TestCase):
             )
             executable = compile_native_files(entry, root / "program.exe")
             completed = subprocess.run([str(executable)], capture_output=True, check=False)
-            self.assertEqual((completed.returncode, completed.stdout), (0, b"10\r\n15\r\n"))
+            self.assertEqual((completed.returncode, completed.stdout), (0, b"10\n15\n"))
 
     def _assert_package_equiv(self, package_init, submodules, main):
         with tempfile.TemporaryDirectory(prefix="piton-package-") as directory:
@@ -3869,7 +3881,7 @@ class Phase5Gates(unittest.TestCase):
             oracle_run = subprocess.run([sys.executable, str(main_py)], capture_output=True, check=False)
             self.assertEqual(
                 (native_run.returncode, native_run.stdout),
-                (oracle_run.returncode, oracle_run.stdout),
+                (oracle_run.returncode, _oracle_stdout(oracle_run)),
                 native_run.stderr,
             )
 
@@ -3886,7 +3898,7 @@ class Phase5Gates(unittest.TestCase):
             oracle_run = subprocess.run([sys.executable, str(root / "main.py")], capture_output=True, check=False)
             self.assertEqual(
                 (native_run.returncode, native_run.stdout),
-                (oracle_run.returncode, oracle_run.stdout),
+                (oracle_run.returncode, _oracle_stdout(oracle_run)),
                 native_run.stderr,
             )
 
@@ -3980,7 +3992,7 @@ class Phase5Gates(unittest.TestCase):
             oracle_run = subprocess.run([sys.executable, str(main_py)], capture_output=True, check=False)
             self.assertEqual(
                 (native_run.returncode, native_run.stdout),
-                (oracle_run.returncode, oracle_run.stdout),
+                (oracle_run.returncode, _oracle_stdout(oracle_run)),
                 native_run.stderr,
             )
 
@@ -4073,7 +4085,7 @@ class Phase5Gates(unittest.TestCase):
             oracle_run = subprocess.run([sys.executable, str(main_py)], capture_output=True, check=False)
             self.assertEqual(
                 (native_run.returncode, native_run.stdout),
-                (oracle_run.returncode, oracle_run.stdout),
+                (oracle_run.returncode, _oracle_stdout(oracle_run)),
                 native_run.stderr,
             )
 
@@ -4107,7 +4119,7 @@ class Phase5Gates(unittest.TestCase):
             oracle_run = subprocess.run([sys.executable, str(main_py)], capture_output=True, check=False)
             self.assertEqual(
                 (native_run.returncode, native_run.stdout),
-                (oracle_run.returncode, oracle_run.stdout),
+                (oracle_run.returncode, _oracle_stdout(oracle_run)),
                 native_run.stderr,
             )
 
@@ -4162,7 +4174,7 @@ class Phase5Gates(unittest.TestCase):
             executable = compile_native_files(entry, root / "program.exe")
             completed = subprocess.run([str(executable)], capture_output=True, check=False)
             self.assertEqual(completed.returncode, 0, completed.stderr.decode(errors="replace"))
-            self.assertEqual(completed.stdout, b"103\r\n")
+            self.assertEqual(completed.stdout, b"103\n")
 
     def test_x86_module_attribute_value_access_fails_closed(self):
         with tempfile.TemporaryDirectory(prefix="piton-module-attr-") as directory:
@@ -4276,7 +4288,7 @@ class Phase5Gates(unittest.TestCase):
             oracle_run = subprocess.run([sys.executable, str(main_py)], capture_output=True, check=False)
             self.assertEqual(
                 (native_run.returncode, native_run.stdout),
-                (oracle_run.returncode, oracle_run.stdout),
+                (oracle_run.returncode, _oracle_stdout(oracle_run)),
                 native_run.stderr,
             )
 
@@ -4732,7 +4744,7 @@ class Phase5Gates(unittest.TestCase):
             executable = compile_native(source, Path(directory) / "program.exe")
             completed = subprocess.run([str(executable)], capture_output=True, check=False)
             self.assertEqual(completed.returncode, 0, completed.stderr.decode(errors="replace"))
-            self.assertEqual(completed.stdout, b"1\r\n")
+            self.assertEqual(completed.stdout, b"1\n")
 
     def test_x86_task_gather_non_task_fails_closed(self):
         source = (
@@ -4790,7 +4802,7 @@ class Phase5Gates(unittest.TestCase):
             executable = compile_native(source, Path(directory) / "program.exe")
             completed = subprocess.run([str(executable)], capture_output=True, check=False)
             self.assertEqual(completed.returncode, 0, completed.stderr.decode(errors="replace"))
-            self.assertEqual(completed.stdout.decode(errors="replace"), "[1, 2]\r\n")
+            self.assertEqual(completed.stdout.decode(errors="replace"), "[1, 2]\n")
 
     def test_x86_bigint_arithmetic(self):
         source = "imprimir(1180591620717411303424 + 1)\n"
@@ -5865,7 +5877,7 @@ class WithProtocolNativeV1(unittest.TestCase):
             self.assertEqual(completed.returncode, 1, completed.stderr.decode(errors="replace"))
             self.assertEqual(
                 completed.stdout.decode(errors="replace"),
-                "exit\r\nValueError\r\nboom\r\n",
+                "exit\nValueError\nboom\n",
             )
             self.assertIn("ValueError: boom", completed.stderr.decode(errors="replace"))
 
@@ -6394,7 +6406,7 @@ class WithProtocolNativeV1(unittest.TestCase):
             self.assertEqual(completed.returncode, 1, completed.stderr.decode(errors="replace"))
             self.assertEqual(
                 completed.stdout.decode(errors="replace"),
-                "exit\r\nValueError\r\nboom\r\n",
+                "exit\nValueError\nboom\n",
             )
             self.assertIn("ValueError: boom", completed.stderr.decode(errors="replace"))
 
