@@ -25,6 +25,18 @@ if not sys.platform.startswith("win32"):
     )
 
 
+def _oracle_stdout(completed: subprocess.CompletedProcess) -> bytes:
+    """ORACLE_LF_V1 (mismo criterio que piton.native_differential).
+
+    En Windows CPython escribe CRLF en modo texto cuando stdout es un pipe; el
+    oraculo de paridad es el de Linux (LF) y el PE nativo emite LF desde
+    STDOUT_BINARY_V1, asi que el oraculo se normaliza antes de comparar.
+    """
+    if sys.platform == "win32":
+        return completed.stdout.replace(b"\r\n", b"\n")
+    return completed.stdout
+
+
 class Phase5Gates(unittest.TestCase):
     def build_run(self, source: str) -> tuple[str, bytes]:
         with tempfile.TemporaryDirectory(prefix="piton-phase5-") as directory:
@@ -1372,7 +1384,7 @@ class Phase5Gates(unittest.TestCase):
             oracle_run = subprocess.run([sys.executable, str(main_py)], capture_output=True, check=False)
             self.assertEqual(
                 (native_run.returncode, native_run.stdout),
-                (oracle_run.returncode, oracle_run.stdout),
+                (oracle_run.returncode, _oracle_stdout(oracle_run)),
                 native_run.stderr,
             )
 
@@ -1389,7 +1401,7 @@ class Phase5Gates(unittest.TestCase):
             oracle_run = subprocess.run([sys.executable, str(root / "main.py")], capture_output=True, check=False)
             self.assertEqual(
                 (native_run.returncode, native_run.stdout),
-                (oracle_run.returncode, oracle_run.stdout),
+                (oracle_run.returncode, _oracle_stdout(oracle_run)),
                 native_run.stderr,
             )
 
@@ -1483,7 +1495,7 @@ class Phase5Gates(unittest.TestCase):
             oracle_run = subprocess.run([sys.executable, str(main_py)], capture_output=True, check=False)
             self.assertEqual(
                 (native_run.returncode, native_run.stdout),
-                (oracle_run.returncode, oracle_run.stdout),
+                (oracle_run.returncode, _oracle_stdout(oracle_run)),
                 native_run.stderr,
             )
 
@@ -1576,7 +1588,7 @@ class Phase5Gates(unittest.TestCase):
             oracle_run = subprocess.run([sys.executable, str(main_py)], capture_output=True, check=False)
             self.assertEqual(
                 (native_run.returncode, native_run.stdout),
-                (oracle_run.returncode, oracle_run.stdout),
+                (oracle_run.returncode, _oracle_stdout(oracle_run)),
                 native_run.stderr,
             )
 
@@ -1610,7 +1622,7 @@ class Phase5Gates(unittest.TestCase):
             oracle_run = subprocess.run([sys.executable, str(main_py)], capture_output=True, check=False)
             self.assertEqual(
                 (native_run.returncode, native_run.stdout),
-                (oracle_run.returncode, oracle_run.stdout),
+                (oracle_run.returncode, _oracle_stdout(oracle_run)),
                 native_run.stderr,
             )
 
@@ -1747,7 +1759,7 @@ class Phase5Gates(unittest.TestCase):
             oracle_run = subprocess.run([sys.executable, str(main_py)], capture_output=True, check=False)
             self.assertEqual(
                 (native_run.returncode, native_run.stdout),
-                (oracle_run.returncode, oracle_run.stdout),
+                (oracle_run.returncode, _oracle_stdout(oracle_run)),
                 native_run.stderr,
             )
 
@@ -3869,7 +3881,7 @@ class Phase5Gates(unittest.TestCase):
             oracle_run = subprocess.run([sys.executable, str(main_py)], capture_output=True, check=False)
             self.assertEqual(
                 (native_run.returncode, native_run.stdout),
-                (oracle_run.returncode, oracle_run.stdout),
+                (oracle_run.returncode, _oracle_stdout(oracle_run)),
                 native_run.stderr,
             )
 
@@ -3886,7 +3898,7 @@ class Phase5Gates(unittest.TestCase):
             oracle_run = subprocess.run([sys.executable, str(root / "main.py")], capture_output=True, check=False)
             self.assertEqual(
                 (native_run.returncode, native_run.stdout),
-                (oracle_run.returncode, oracle_run.stdout),
+                (oracle_run.returncode, _oracle_stdout(oracle_run)),
                 native_run.stderr,
             )
 
@@ -3980,7 +3992,7 @@ class Phase5Gates(unittest.TestCase):
             oracle_run = subprocess.run([sys.executable, str(main_py)], capture_output=True, check=False)
             self.assertEqual(
                 (native_run.returncode, native_run.stdout),
-                (oracle_run.returncode, oracle_run.stdout),
+                (oracle_run.returncode, _oracle_stdout(oracle_run)),
                 native_run.stderr,
             )
 
@@ -4073,7 +4085,7 @@ class Phase5Gates(unittest.TestCase):
             oracle_run = subprocess.run([sys.executable, str(main_py)], capture_output=True, check=False)
             self.assertEqual(
                 (native_run.returncode, native_run.stdout),
-                (oracle_run.returncode, oracle_run.stdout),
+                (oracle_run.returncode, _oracle_stdout(oracle_run)),
                 native_run.stderr,
             )
 
@@ -4107,7 +4119,7 @@ class Phase5Gates(unittest.TestCase):
             oracle_run = subprocess.run([sys.executable, str(main_py)], capture_output=True, check=False)
             self.assertEqual(
                 (native_run.returncode, native_run.stdout),
-                (oracle_run.returncode, oracle_run.stdout),
+                (oracle_run.returncode, _oracle_stdout(oracle_run)),
                 native_run.stderr,
             )
 
@@ -4276,7 +4288,7 @@ class Phase5Gates(unittest.TestCase):
             oracle_run = subprocess.run([sys.executable, str(main_py)], capture_output=True, check=False)
             self.assertEqual(
                 (native_run.returncode, native_run.stdout),
-                (oracle_run.returncode, oracle_run.stdout),
+                (oracle_run.returncode, _oracle_stdout(oracle_run)),
                 native_run.stderr,
             )
 

@@ -8257,6 +8257,38 @@ def compile_native_files(entry: str | Path, output: str | Path) -> Path:
     return _compile_native_mir(mir, output)
 
 
+_runtime_object: Path | None = None
+_runtime_object_key: tuple[int, int] | None = None
+
+
+def _compiled_runtime_object(gcc: str) -> Path:
+    """Compila native_runtime.c una sola vez por proceso (RUNTIME_OBJ_CACHE_V1).
+
+    ``_compile_native_mir`` recompilaba los ~250 KB del runtime con ``-O2`` en
+    CADA build. Medido en Linux con mingw: 7,4 s por compilacion; con ~900
+    builds en la suite Windows eso eran horas de runner y el job de 300 min
+    moria justo al terminar. El objeto se reutiliza mientras no cambien
+    (mtime_ns, tamano) del fuente.
+    """
+    global _runtime_object, _runtime_object_key
+    source = Path(__file__).with_name("native_runtime.c")
+    status = source.stat()
+    key = (status.st_mtime_ns, status.st_size)
+    if _runtime_object is not None and _runtime_object_key == key and _runtime_object.is_file():
+        return _runtime_object
+    cache_dir = Path(tempfile.mkdtemp(prefix="piton-runtime-cache-"))
+    target = cache_dir / "native_runtime.obj"
+    compiled = subprocess.run(
+        [gcc, "-std=c11", "-O2", "-c", str(source), "-o", str(target)],
+        capture_output=True, text=True,
+    )
+    if compiled.returncode:
+        raise NativeBuildError(compiled.stderr or compiled.stdout)
+    _runtime_object = target
+    _runtime_object_key = key
+    return target
+
+
 def _compile_native_mir(mir: MIRModule, output: str | Path) -> Path:
     nasm = shutil.which("nasm")
     gcc = shutil.which("gcc")
@@ -8268,18 +8300,11 @@ def _compile_native_mir(mir: MIRModule, output: str | Path) -> Path:
         directory_path = Path(directory)
         assembly = directory_path / "program.asm"
         object_file = directory_path / "program.obj"
-        runtime_object = directory_path / "native_runtime.obj"
         assembly.write_text(emit_nasm(mir), encoding="ascii")
         assembled = subprocess.run([nasm, "-f", "win64", str(assembly), "-o", str(object_file)], capture_output=True, text=True)
         if assembled.returncode:
             raise NativeBuildError(assembled.stderr or assembled.stdout)
-        runtime_source = Path(__file__).with_name("native_runtime.c")
-        runtime_compiled = subprocess.run(
-            [gcc, "-std=c11", "-O2", "-c", str(runtime_source), "-o", str(runtime_object)],
-            capture_output=True, text=True,
-        )
-        if runtime_compiled.returncode:
-            raise NativeBuildError(runtime_compiled.stderr or runtime_compiled.stdout)
+        runtime_object = _compiled_runtime_object(gcc)
         linked = subprocess.run([gcc, str(object_file), str(runtime_object), "-o", str(output_path), "-lm"], capture_output=True, text=True)
         if linked.returncode:
             raise NativeBuildError(linked.stderr or linked.stdout)

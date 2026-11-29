@@ -75,7 +75,7 @@ jobs:
 
     - name: Run tests (Windows)
       run: |
-        pi test tests/ -v --tb=short --ignore=tests/test_windows_validate.py
+        python -m pytest tests/ -v --tb=short --ignore=tests/test_windows_validate.py --durations=25
 
     - name: Verify CPython oracle
       run: |
