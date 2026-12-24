@@ -517,7 +517,8 @@ static long piton_float_from_str(const char*s);
  * bool/None etiquetados. Errores: ValueError con el mismo mensaje y posicion
  * que CPython (JSONDecodeError es subclase de ValueError; el tipo del error es
  * la unica diferencia declarada). Enteros fuera de i64 -> OverflowError. */
-typedef struct{const unsigned char*s;long n;long p;int err;}JLP;
+#define JL_MAX_DEPTH 256
+typedef struct{const unsigned char*s;long n;long p;int err;int depth;}JLP;
 static void jl_err(JLP*q,const char*msg,long pos){
   long line=1,last=-1;
   for(long i=0;i<pos&&i<q->n;++i)if(q->s[i]=='\n'){++line;last=i;}
@@ -707,8 +708,13 @@ static PitonSlot jl_val(JLP*q){
   if(p>=q->n){jl_err(q,"Expecting value",p);return r;}
   unsigned char c=q->s[p];
   if(c=='"'){char*t=jl_string(q);if(!t)return r;r.bits=(long)t;r.kind=PK_STR;return r;}
-  if(c=='{')return jl_obj(q);
-  if(c=='[')return jl_arr(q);
+  if(c=='{'||c=='['){
+    if(q->depth>=JL_MAX_DEPTH){jl_err(q,"Maximum JSON nesting depth exceeded",p);return r;}
+    ++q->depth;
+    r=c=='{'?jl_obj(q):jl_arr(q);
+    --q->depth;
+    return r;
+  }
   if(jl_lit(q,"null")){return r;}
   if(jl_lit(q,"true")){r.bits=1;r.kind=PK_BOOL;return r;}
   if(jl_lit(q,"false")){r.bits=0;r.kind=PK_BOOL;return r;}
@@ -720,7 +726,7 @@ static PitonSlot jl_val(JLP*q){
   jl_err(q,"Expecting value",p);return r;
 }
 static long piton_json_loads(long text){
-  JLP q;q.s=(const unsigned char*)text;q.n=(long)piton_strlen((const char*)text);q.p=0;q.err=0;
+  JLP q;q.s=(const unsigned char*)text;q.n=(long)piton_strlen((const char*)text);q.p=0;q.err=0;q.depth=0;
   PitonSlot v=jl_val(&q);
   if(q.err)return 0;
   jl_ws(&q);

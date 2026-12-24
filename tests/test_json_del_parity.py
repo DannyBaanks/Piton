@@ -119,6 +119,25 @@ class JsonLoadsNativeV1(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("ValueError: Expecting ',' delimiter: line 1 column 4 (char 3)", r.stderr)
 
+    def test_nesting_limit_accepts_boundary(self):
+        nested = "[" * 256 + "0" + "]" * 256
+        r = _run(f'importar json\nimprimir (longitud (json .loads ("{nested}")))\n')
+        self.assertEqual((r.returncode, r.stdout), (0, "1\n"))
+
+    def test_nesting_limit_rejects_deep_inputs(self):
+        too_deep = (
+            "[" * 257 + "0" + "]" * 257,
+            '{"a":' * 257 + "0" + "}" * 257,
+            "[" * 257,
+        )
+        for nested in too_deep:
+            escaped = nested.replace('"', '\\"')
+            r = _run(
+                f'importar json\nintentar:\n    json .loads ("{escaped}")\n'
+                'excepto ValueError:\n    imprimir ("VE")\n'
+            )
+            self.assertEqual((r.returncode, r.stdout), (0, "VE\n"))
+
     def test_dump_and_load_file(self):
         import tempfile as _tf
         with _tf.TemporaryDirectory(prefix="piton-jdl-") as d:
