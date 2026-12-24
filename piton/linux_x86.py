@@ -516,8 +516,15 @@ static long piton_float_from_str(const char*s);
 /* JSON_LOADS_NATIVE_V1: json.loads en C. Construye dict/list/str/int/float/
  * bool/None etiquetados. Errores: ValueError con el mismo mensaje y posicion
  * que CPython (JSONDecodeError es subclase de ValueError; el tipo del error es
- * la unica diferencia declarada). Enteros fuera de i64 -> OverflowError. */
-#define JL_MAX_DEPTH 256
+ * la unica diferencia declarada). Enteros fuera de i64 -> OverflowError.
+ * JSON_NEST_LIMIT_V1: anidamiento de contenedores acotado. Medido contra el
+ * oraculo (CPython 3.12 de esta maquina, recursionlimit por defecto 1000):
+ * json.loads acepta hasta 9997 contenedores abiertos y en 9998 lanza
+ * RecursionError "maximum recursion depth exceeded while decoding a JSON
+ * array|object from a unicode string" (sin posicion). El limite nativo replica
+ * esa frontera por contenedor abierto (array y objeto cuentan igual; en
+ * entrada mixta el mensaje es el del contenedor que se intento abrir). */
+#define JL_MAX_DEPTH 9997
 typedef struct{const unsigned char*s;long n;long p;int err;int depth;}JLP;
 static void jl_err(JLP*q,const char*msg,long pos){
   long line=1,last=-1;
@@ -709,7 +716,16 @@ static PitonSlot jl_val(JLP*q){
   unsigned char c=q->s[p];
   if(c=='"'){char*t=jl_string(q);if(!t)return r;r.bits=(long)t;r.kind=PK_STR;return r;}
   if(c=='{'||c=='['){
-    if(q->depth>=JL_MAX_DEPTH){jl_err(q,"Maximum JSON nesting depth exceeded",p);return r;}
+    /* JSON_NEST_LIMIT_V1: se comprueba ANTES de la recursion para acotar la
+     * pila C; el decremento cubre exitos y errores (no hay return entre ++ y
+     * --). RecursionError como CPython (subclase de RuntimeError, no de
+     * ValueError), sin posicion: el RecursionError de CPython no la lleva. */
+    if(q->depth>=JL_MAX_DEPTH){
+      piton_raise_set("RecursionError",c=='['
+        ?"maximum recursion depth exceeded while decoding a JSON array from a unicode string"
+        :"maximum recursion depth exceeded while decoding a JSON object from a unicode string");
+      q->err=1;return r;
+    }
     ++q->depth;
     r=c=='{'?jl_obj(q):jl_arr(q);
     --q->depth;
