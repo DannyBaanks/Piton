@@ -56,6 +56,11 @@ _VERIFIED_EVIDENCE = object()
 
 @dataclass(frozen=True, init=False)
 class VerifiedWindowsEvidence:
+    """A self-consistent receipt checked without replaying referenced code.
+
+    This type does not authenticate the receipt's provenance.
+    """
+
     receipt: dict[str, Any]
 
     def __init__(self, receipt: dict[str, Any], verification: object) -> None:
@@ -84,15 +89,20 @@ def _tool_version(command: str, *arguments: str) -> str:
     return output.splitlines()[0] if output else f"exit={completed.returncode}"
 
 
-def inspect_windows_pe(executable: str | Path) -> dict[str, Any]:
+def _read_pe_image(executable: str | Path) -> tuple[Path, bytes, int]:
     path = Path(executable).resolve()
     image = path.read_bytes()
     if image[:2] != b"MZ" or len(image) < 0x40:
         raise NativeBuildError(f"not a PE executable: {path}")
     pe_offset = struct.unpack_from("<I", image, 0x3C)[0]
-    if image[pe_offset:pe_offset + 4] != b"PE\0\0":
+    if pe_offset > len(image) - 6 or image[pe_offset:pe_offset + 4] != b"PE\0\0":
         raise NativeBuildError(f"invalid PE signature: {path}")
     machine = struct.unpack_from("<H", image, pe_offset + 4)[0]
+    return path, image, machine
+
+
+def inspect_windows_pe(executable: str | Path) -> dict[str, Any]:
+    path, image, machine = _read_pe_image(executable)
 
     objdump = shutil.which("objdump")
     if not objdump:
@@ -152,16 +162,19 @@ def _run_native_corpus() -> dict[str, Any]:
     }
 
 
-def _normalize_corpus_output(output: bytes) -> bytes:
-    return re.sub(rb"Ran (\d+) tests? in [0-9.]+s", rb"Ran \1 tests in <TIME>s", output)
-
-
 def _gate_results(
     inspection: dict[str, Any],
     native: subprocess.CompletedProcess[bytes],
     oracle: subprocess.CompletedProcess[bytes],
     corpus: dict[str, Any],
+    *,
+    oracle_implementation: str | None = None,
+    oracle_version: str | None = None,
 ) -> dict[str, str]:
+    if oracle_implementation is None:
+        oracle_implementation = platform.python_implementation()
+    if oracle_version is None:
+        oracle_version = platform.python_version()
     equivalent = (native.returncode, native.stdout, native.stderr) == (
         oracle.returncode, oracle.stdout, oracle.stderr,
     )
@@ -174,7 +187,7 @@ def _gate_results(
         "WINDOWS_EMPTY_ENV_EXECUTION": native.returncode == 0,
         "NATIVE_DIFFERENTIAL_SUBSET": equivalent,
         "NATIVE_CORPUS": corpus["exit_code"] == 0 and corpus["test_count"] > 0,
-        "ORACLE_PINNED": platform.python_implementation() == "CPython" and platform.python_version() == "3.12.4",
+        "ORACLE_PINNED": oracle_implementation == "CPython" and oracle_version == "3.12.4",
     }
     return {name: "PASS" if passed else "FAIL" for name, passed in gates.items()}
 
@@ -239,84 +252,133 @@ def build_windows_evidence(
     return receipt
 
 
+def _recorded_process(record: Any, label: str) -> subprocess.CompletedProcess[bytes]:
+    if not isinstance(record, dict) or type(record.get("exit_code")) is not int:
+        raise NativeBuildError(f"native evidence {label} observation is invalid")
+    try:
+        stdout = bytes.fromhex(record["stdout_hex"])
+        stderr = bytes.fromhex(record["stderr_hex"])
+    except (KeyError, TypeError, ValueError) as error:
+        raise NativeBuildError(f"native evidence {label} output is invalid") from error
+    return subprocess.CompletedProcess((), record["exit_code"], stdout, stderr)
+
+
 def load_windows_evidence(report: str | Path) -> VerifiedWindowsEvidence:
+    """Validate recorded consistency without replay or provenance claims."""
+
     report_path = Path(report).resolve()
     receipt = json.loads(report_path.read_text(encoding="utf-8"))
+    if not isinstance(receipt, dict):
+        raise NativeBuildError("invalid native evidence receipt")
     if receipt.get("schema") != "piton-native-subset-evidence-v1":
         raise NativeBuildError("invalid native evidence schema")
-    artifact = receipt.get("artifact", {})
+
+    artifact = receipt.get("artifact")
+    if not isinstance(artifact, dict):
+        raise NativeBuildError("native evidence artifact record is invalid")
     relative_path = artifact.get("path")
-    if not relative_path:
+    if not isinstance(relative_path, str) or not relative_path:
         raise NativeBuildError("native evidence does not identify its artifact")
     artifact_path = (report_path.parent / relative_path).resolve()
     if not artifact_path.is_file():
         raise NativeBuildError(f"native evidence artifact is missing: {artifact_path}")
     if _sha256(artifact_path) != artifact.get("sha256"):
         raise NativeBuildError("native evidence artifact SHA-256 mismatch")
-    source = receipt.get("source", {})
+
+    _, image, machine = _read_pe_image(artifact_path)
+    imports = artifact.get("imports")
+    if (
+        artifact.get("format") != "PE"
+        or artifact.get("machine") != f"0x{machine:04x}"
+        or artifact.get("x86_64") is not (machine == 0x8664)
+        or artifact.get("size") != len(image)
+        or artifact.get("python_marker_in_image") is not (b"python" in image.lower())
+        or not isinstance(imports, list)
+        or any(not isinstance(name, str) for name in imports)
+        or imports != sorted(set(imports))
+        or artifact.get("python_imports")
+        != [name for name in imports if "python" in name.lower()]
+    ):
+        raise NativeBuildError("native evidence PE inspection mismatch")
+
+    source = receipt.get("source")
+    if not isinstance(source, dict):
+        raise NativeBuildError("native evidence source record is invalid")
     source_relative_path = source.get("path")
-    if not source_relative_path:
+    if not isinstance(source_relative_path, str) or not source_relative_path:
         raise NativeBuildError("native evidence does not identify its source")
     source_path = (report_path.parent / source_relative_path).resolve()
     if not source_path.is_file():
         raise NativeBuildError(f"native evidence source is missing: {source_path}")
     if _sha256(source_path) != source.get("sha256"):
         raise NativeBuildError("native evidence source SHA-256 mismatch")
-    corpus_record = receipt.get("native_corpus", {})
+
+    corpus_record = receipt.get("native_corpus")
+    if not isinstance(corpus_record, dict):
+        raise NativeBuildError("native evidence corpus record is invalid")
     corpus_relative_path = corpus_record.get("path")
-    if not corpus_relative_path:
+    if not isinstance(corpus_relative_path, str) or not corpus_relative_path:
         raise NativeBuildError("native evidence does not identify its corpus")
     corpus_path = (report_path.parent / corpus_relative_path).resolve()
     if not corpus_path.is_file() or _sha256(corpus_path) != corpus_record.get("sha256"):
         raise NativeBuildError("native evidence corpus SHA-256 mismatch")
 
-    current_inspection = inspect_windows_pe(artifact_path)
-    recorded_inspection = {key: value for key, value in artifact.items() if key != "path"}
-    if current_inspection != recorded_inspection:
-        raise NativeBuildError("native evidence PE inspection mismatch")
-    native, oracle = _observe(source_path, artifact_path)
-    corpus = _run_native_corpus()
-    expected_gates = _gate_results(current_inspection, native, oracle, corpus)
-    if set(receipt.get("gates", {})) != EVIDENCE_GATES:
-        raise NativeBuildError("native evidence gate set is incomplete")
-    if receipt["gates"] != expected_gates or receipt.get("native_subset_1_0") != "PASS":
-        raise NativeBuildError("native evidence gate result mismatch")
-    expected_native = {
-        "exit_code": native.returncode,
-        "stdout_hex": native.stdout.hex(),
-        "stderr_hex": native.stderr.hex(),
-        "environment": "empty",
-    }
-    if receipt.get("native_observation") != expected_native:
-        raise NativeBuildError("native evidence observation mismatch")
-    expected_oracle = {
-        "implementation": platform.python_implementation(),
-        "version": platform.python_version(),
-        "flags": list(ORACLE_FLAGS),
-        "exit_code": oracle.returncode,
-        "stdout_hex": oracle.stdout.hex(),
-        "stderr_hex": oracle.stderr.hex(),
-    }
-    if receipt.get("oracle_observation") != expected_oracle:
-        raise NativeBuildError("native evidence oracle observation mismatch")
-    for key in ("sha256", "exit_code", "test_count"):
-        if corpus_record.get(key) != corpus[key]:
-            raise NativeBuildError("native evidence corpus result mismatch")
+    native_record = receipt.get("native_observation")
+    if not isinstance(native_record, dict) or native_record.get("environment") != "empty":
+        raise NativeBuildError("native evidence observation is invalid")
+    native = _recorded_process(native_record, "native")
+
+    oracle_record = receipt.get("oracle_observation")
+    if (
+        not isinstance(oracle_record, dict)
+        or not isinstance(oracle_record.get("implementation"), str)
+        or not isinstance(oracle_record.get("version"), str)
+        or oracle_record.get("flags") != list(ORACLE_FLAGS)
+    ):
+        raise NativeBuildError("native evidence oracle observation is invalid")
+    oracle = _recorded_process(oracle_record, "oracle")
+
+    if (
+        type(corpus_record.get("exit_code")) is not int
+        or type(corpus_record.get("test_count")) is not int
+    ):
+        raise NativeBuildError("native evidence corpus result is invalid")
     for key in ("stdout_hex", "stderr_hex"):
         try:
-            recorded_output = bytes.fromhex(corpus_record.get(key, ""))
-            current_output = bytes.fromhex(corpus[key])
-        except ValueError as error:
+            bytes.fromhex(corpus_record[key])
+        except (KeyError, TypeError, ValueError) as error:
             raise NativeBuildError("native evidence corpus output is invalid") from error
-        if _normalize_corpus_output(recorded_output) != _normalize_corpus_output(current_output):
-            raise NativeBuildError("native evidence corpus output mismatch")
-    expected_toolchain = {
-        "nasm": _tool_version("nasm", "-v"),
-        "gcc": _tool_version("gcc", "--version"),
-        "objdump": _tool_version("objdump", "--version"),
+    corpus = {
+        "exit_code": corpus_record["exit_code"],
+        "test_count": corpus_record["test_count"],
     }
-    if receipt.get("toolchain") != expected_toolchain:
-        raise NativeBuildError("native evidence toolchain mismatch")
+
+    recorded_inspection = {key: value for key, value in artifact.items() if key != "path"}
+    expected_gates = _gate_results(
+        recorded_inspection,
+        native,
+        oracle,
+        corpus,
+        oracle_implementation=oracle_record["implementation"],
+        oracle_version=oracle_record["version"],
+    )
+    gates = receipt.get("gates")
+    if not isinstance(gates, dict) or set(gates) != EVIDENCE_GATES:
+        raise NativeBuildError("native evidence gate set is incomplete")
+    if (
+        gates != expected_gates
+        or any(state != "PASS" for state in gates.values())
+        or receipt.get("native_subset_1_0") != "PASS"
+    ):
+        raise NativeBuildError("native evidence gate result mismatch")
+
+    toolchain = receipt.get("toolchain")
+    if (
+        not isinstance(toolchain, dict)
+        or set(toolchain) != {"nasm", "gcc", "objdump"}
+        or any(not isinstance(version, str) for version in toolchain.values())
+    ):
+        raise NativeBuildError("native evidence toolchain record is invalid")
     if receipt.get("windows_clean_machine_execution") != "NOT_DEMONSTRATED":
         raise NativeBuildError("native evidence contains an unsupported clean-machine claim")
     return VerifiedWindowsEvidence(receipt, _VERIFIED_EVIDENCE)

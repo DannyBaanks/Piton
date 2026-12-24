@@ -132,7 +132,7 @@ def _native_subset_milestone(evidence: VerifiedWindowsEvidence | None) -> Gate:
         and all(state == "PASS" for state in receipt["gates"].values())
     )
     if valid:
-        return Gate("NATIVE_SUBSET_1_0", "PASS", "x86-64 PE, empty-env execution, no Python import/marker and CPython differential match")
+        return Gate("NATIVE_SUBSET_1_0", "PASS", "receipt records x86-64 PE, empty-env execution, no Python import/marker and CPython differential match")
     return Gate("NATIVE_SUBSET_1_0", "NOT_DEMONSTRATED", "receipt is absent, invalid or contains a failing gate")
 
 
@@ -180,7 +180,11 @@ def render_summary(dashboard: dict[str, Any]) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Render the Pitón Phase 14 dashboard")
     parser.add_argument("--format", choices=("json", "markdown", "summary"), default="json")
-    parser.add_argument("--native-receipt", type=Path)
+    parser.add_argument(
+        "--native-receipt",
+        type=Path,
+        help="passively check a receipt without replaying code or authenticating provenance",
+    )
     args = parser.parse_args()
     receipt = None
     if args.native_receipt:

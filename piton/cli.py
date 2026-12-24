@@ -330,9 +330,12 @@ def _parser() -> argparse.ArgumentParser:
 
     doctor = subcomandos.add_parser("doctor", help="diagnostica el entorno del compilador")
 
-    evidence = subcomandos.add_parser("evidence", help="muestra la evidencia verificada del compilador")
+    evidence = subcomandos.add_parser(
+        "evidence",
+        help="valida pasivamente un recibo de evidencia del compilador",
+    )
     evidence.add_argument("--receipt", "--recibo", dest="receipt", type=Path,
-                          help="recibo nativo Windows requerido para NATIVE_SUBSET_1_0 = PASS")
+                          help="recibo Windows comprobado sin reproducir código ni autenticar su procedencia")
     evidence.add_argument("--format", choices=("summary", "markdown", "json"), default="summary")
 
     test = subcomandos.add_parser("test", help="corre la suite de tests (pytest)")

@@ -266,7 +266,7 @@ pi emit tokens hola.piton                   # tokens y transformaciones
 pi emit mir hola.piton                      # MIR JSON determinista
 pi targets                                  # targets y toolchain real del host
 pi doctor                                   # diagnostica el entorno del compilador
-pi evidence --format summary                # evidencia verificada del compilador
+pi evidence --format summary                # recibo validado pasivamente, sin replay
 pi test tests/test_phase14.py -q            # pruebas
 pi corpus --areas literals --limit 4        # corpus diferencial focalizado
 pi version / pi --version / pi -V           # la misma fuente: piton.__version__
