@@ -218,8 +218,12 @@ class CorpusTests(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(os, "symlink"), "symlinks are unavailable")
     def test_symlinked_cases_directory_is_rejected(self):
+        # os.symlink exige que el padre del enlace exista: creamos cases_dir
+        # real y lo sustituimos por el symlink a un directorio externo.
+        self.manager.cases_dir.mkdir(parents=True)
         outside = Path(self.tmp.name) / "outside-cases"
         outside.mkdir()
+        self.manager.cases_dir.rmdir()
         self.manager.cases_dir.symlink_to(outside, target_is_directory=True)
         comparison = fake_comparison(
             "print('directory')\n", Classification.EQUIV, piton_executed=True
