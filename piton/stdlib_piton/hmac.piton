@@ -1,21 +1,19 @@
 clase HMAC :
     funcion __init__ (self,key,msg=Nada,digestmod=Nada):
-        self.key = key
-        self.digestmod = digestmod
+        lanzar NotImplementedError ('hmac.HMAC no esta implementado en el backend nativo')
     funcion update (self,msg):
-        pasar
+        lanzar NotImplementedError ('hmac.HMAC.update no esta implementado en el backend nativo')
     funcion copy (self):
-        devolver HMAC(self.key,digestmod=self.digestmod)
+        lanzar NotImplementedError ('hmac.HMAC.copy no esta implementado en el backend nativo')
     funcion digest (self):
-        devolver b""
+        lanzar NotImplementedError ('hmac.HMAC.digest no esta implementado en el backend nativo')
     funcion hexdigest (self):
-        devolver ""
+        lanzar NotImplementedError ('hmac.HMAC.hexdigest no esta implementado en el backend nativo')
 funcion new (key,msg=Nada,digestmod=Nada):
-    devolver HMAC(key,msg,digestmod)
+    lanzar NotImplementedError ('hmac.new no esta implementado en el backend nativo')
 funcion digest (key,msg,digestmod):
-    h = HMAC(key,msg,digestmod)
-    devolver h.digest()
+    lanzar NotImplementedError ('hmac.digest no esta implementado en el backend nativo')
 funcion compare_digest (a,b):
-    devolver a == b
+    lanzar NotImplementedError ('hmac.compare_digest no esta implementado en el backend nativo')
 trans_36 = b""
 trans_5C = b""
