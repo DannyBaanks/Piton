@@ -119,6 +119,77 @@ class JsonLoadsNativeV1(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("ValueError: Expecting ',' delimiter: line 1 column 4 (char 3)", r.stderr)
 
+    def test_nesting_limit_matches_cpython_boundary(self):
+        # JSON_NEST_LIMIT_V1: frontera medida contra el oraculo (CPython 3.12,
+        # recursionlimit 1000): 9997 contenedores abiertos OK, 9998 -> RecursionError.
+        nested = "[" * 9997 + "0" + "]" * 9997
+        r = _run(f'importar json\nimprimir (longitud (json .loads ("{nested}")))\n')
+        self.assertEqual((r.returncode, r.stdout), (0, "1\n"))
+
+    def test_nesting_limit_rejects_deep_arrays(self):
+        too_deep = "[" * 9998 + "0" + "]" * 9998
+        r = _run(
+            f'importar json\nintentar:\n    json .loads ("{too_deep}")\n'
+            'excepto RecursionError:\n    imprimir ("RE")\n'
+        )
+        self.assertEqual((r.returncode, r.stdout), (0, "RE\n"))
+
+    def test_nesting_limit_rejects_deep_objects(self):
+        too_deep = '{"a":' * 9998 + "0" + "}" * 9998
+        escaped = too_deep.replace('"', '\\"')
+        r = _run(
+            f'importar json\nintentar:\n    json .loads ("{escaped}")\n'
+            'excepto RecursionError:\n    imprimir ("RE")\n'
+        )
+        self.assertEqual((r.returncode, r.stdout), (0, "RE\n"))
+
+    def test_nesting_limit_rejects_deep_mixed_and_message(self):
+        # Entrada mixta: array y objeto cuentan igual; el mensaje es el del
+        # contenedor que se intento abrir (aqui, objeto), como en CPython.
+        too_deep = '[{"a":' * 4999 + "0" + "}]" * 4999
+        escaped = too_deep.replace('"', '\\"')
+        r = _run(
+            f'importar json\nintentar:\n    json .loads ("{escaped}")\n'
+            'excepto RecursionError como e:\n    imprimir (e )\n'
+        )
+        self.assertEqual((r.returncode, r.stdout), (0, "maximum recursion depth exceeded while decoding a JSON object from a unicode string\n"))
+
+    def test_nesting_limit_rejects_malformed_deep_input(self):
+        # Input profundo MALFORMADO: el desborde se detecta antes de agotar
+        # la pila C; el unwind del depth es seguro (no hay return entre ++ y --).
+        malformed = "[" * 9998
+        r = _run(
+            f'importar json\nintentar:\n    json .loads ("{malformed}")\n'
+            'excepto RecursionError:\n    imprimir ("RE")\n'
+        )
+        self.assertEqual((r.returncode, r.stdout), (0, "RE\n"))
+
+    def test_nesting_limit_covers_first_class_alias_paths(self):
+        # JSON_VALUE_ALIAS_V2 / JSON_LOAD_FILE_V1: el limite debe aplicar
+        # tambien a `f = json.loads` (piton_json_loads_slot) y `desde json importar`.
+        too_deep = "[" * 9998 + "0" + "]" * 9998
+        r = _run(
+            f'importar json\nf = json .loads\nintentar:\n    f ("{too_deep}")\n'
+            'excepto RecursionError:\n    imprimir ("RE1")\n'
+        )
+        self.assertEqual((r.returncode, r.stdout), (0, "RE1\n"))
+        r = _run(
+            f'desde json importar loads\nintentar:\n    loads ("{too_deep}")\n'
+            'excepto RecursionError:\n    imprimir ("RE2")\n'
+        )
+        self.assertEqual((r.returncode, r.stdout), (0, "RE2\n"))
+
+    def test_nesting_limit_recursionerror_not_valueerror(self):
+        # Jerarquia: RecursionError es subclase de RuntimeError, NO de
+        # ValueError; un handler de ValueError no debe atraparlo (como CPython).
+        too_deep = "[" * 9998 + "0" + "]" * 9998
+        r = _run(
+            f'importar json\nintentar:\n    json .loads ("{too_deep}")\n'
+            'excepto ValueError:\n    imprimir ("VE")\n'
+            'excepto RecursionError:\n    imprimir ("RE")\n'
+        )
+        self.assertEqual((r.returncode, r.stdout), (0, "RE\n"))
+
     def test_dump_and_load_file(self):
         import tempfile as _tf
         with _tf.TemporaryDirectory(prefix="piton-jdl-") as d:

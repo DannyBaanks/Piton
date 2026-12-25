@@ -516,8 +516,16 @@ static long piton_float_from_str(const char*s);
 /* JSON_LOADS_NATIVE_V1: json.loads en C. Construye dict/list/str/int/float/
  * bool/None etiquetados. Errores: ValueError con el mismo mensaje y posicion
  * que CPython (JSONDecodeError es subclase de ValueError; el tipo del error es
- * la unica diferencia declarada). Enteros fuera de i64 -> OverflowError. */
-typedef struct{const unsigned char*s;long n;long p;int err;}JLP;
+ * la unica diferencia declarada). Enteros fuera de i64 -> OverflowError.
+ * JSON_NEST_LIMIT_V1: anidamiento de contenedores acotado. Medido contra el
+ * oraculo (CPython 3.12 de esta maquina, recursionlimit por defecto 1000):
+ * json.loads acepta hasta 9997 contenedores abiertos y en 9998 lanza
+ * RecursionError "maximum recursion depth exceeded while decoding a JSON
+ * array|object from a unicode string" (sin posicion). El limite nativo replica
+ * esa frontera por contenedor abierto (array y objeto cuentan igual; en
+ * entrada mixta el mensaje es el del contenedor que se intento abrir). */
+#define JL_MAX_DEPTH 9997
+typedef struct{const unsigned char*s;long n;long p;int err;int depth;}JLP;
 static void jl_err(JLP*q,const char*msg,long pos){
   long line=1,last=-1;
   for(long i=0;i<pos&&i<q->n;++i)if(q->s[i]=='\n'){++line;last=i;}
@@ -707,8 +715,22 @@ static PitonSlot jl_val(JLP*q){
   if(p>=q->n){jl_err(q,"Expecting value",p);return r;}
   unsigned char c=q->s[p];
   if(c=='"'){char*t=jl_string(q);if(!t)return r;r.bits=(long)t;r.kind=PK_STR;return r;}
-  if(c=='{')return jl_obj(q);
-  if(c=='[')return jl_arr(q);
+  if(c=='{'||c=='['){
+    /* JSON_NEST_LIMIT_V1: se comprueba ANTES de la recursion para acotar la
+     * pila C; el decremento cubre exitos y errores (no hay return entre ++ y
+     * --). RecursionError como CPython (subclase de RuntimeError, no de
+     * ValueError), sin posicion: el RecursionError de CPython no la lleva. */
+    if(q->depth>=JL_MAX_DEPTH){
+      piton_raise_set("RecursionError",c=='['
+        ?"maximum recursion depth exceeded while decoding a JSON array from a unicode string"
+        :"maximum recursion depth exceeded while decoding a JSON object from a unicode string");
+      q->err=1;return r;
+    }
+    ++q->depth;
+    r=c=='{'?jl_obj(q):jl_arr(q);
+    --q->depth;
+    return r;
+  }
   if(jl_lit(q,"null")){return r;}
   if(jl_lit(q,"true")){r.bits=1;r.kind=PK_BOOL;return r;}
   if(jl_lit(q,"false")){r.bits=0;r.kind=PK_BOOL;return r;}
@@ -720,7 +742,7 @@ static PitonSlot jl_val(JLP*q){
   jl_err(q,"Expecting value",p);return r;
 }
 static long piton_json_loads(long text){
-  JLP q;q.s=(const unsigned char*)text;q.n=(long)piton_strlen((const char*)text);q.p=0;q.err=0;
+  JLP q;q.s=(const unsigned char*)text;q.n=(long)piton_strlen((const char*)text);q.p=0;q.err=0;q.depth=0;
   PitonSlot v=jl_val(&q);
   if(q.err)return 0;
   jl_ws(&q);
