@@ -176,6 +176,27 @@ class NativeSubsetEvidenceTests(unittest.TestCase):
             with self.assertRaisesRegex(NativeBuildError, "not a PE"):
                 inspect_windows_pe(path)
 
+    def test_receipt_paths_are_confined_to_the_receipt_directory(self) -> None:
+        # Receipts are untrusted: absolute paths and ``..`` traversal must be
+        # rejected instead of turning the loader into an existence/SHA-256
+        # oracle over attacker-selected files.
+        with tempfile.TemporaryDirectory(prefix="piton-evidence-") as directory:
+            root = Path(directory)
+            report, _ = _write_recorded_receipt(root)
+            outside = root.parent / "outside-secret"
+            outside.write_text("secret\n", encoding="utf-8")
+            outside_sha = _sha256(outside)
+            for section, key in (("artifact", "path"), ("source", "path"), ("native_corpus", "path")):
+                for hostile in ("/etc/hostname", "../outside-secret", str(outside)):
+                    with self.subTest(section=section, hostile=hostile):
+                        receipt = json.loads(report.read_text(encoding="utf-8"))
+                        receipt[section][key] = hostile
+                        report.write_text(json.dumps(receipt), encoding="utf-8")
+                        with self.assertRaisesRegex(NativeBuildError, "escapes the receipt directory"):
+                            load_windows_evidence(report)
+            self.assertEqual(outside.read_text(encoding="utf-8"), "secret\n")
+            self.assertEqual(_sha256(outside), outside_sha)
+
 
 class NasmEmitterFloatEmissionTests(unittest.TestCase):
     """Runs on every host: this is assembler text, not a linked binary.

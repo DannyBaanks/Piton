@@ -200,6 +200,11 @@ def build_windows_evidence(
     source_path = Path(source).resolve()
     executable_path = Path(executable).resolve()
     report_path = Path(report).resolve()
+    # Receipt-referenced paths are confined to the receipt directory at load
+    # time; stage external files there so the receipt stays loadable.
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    source_path = _stage_receipt_file(source_path, report_path.parent)
+    executable_path = _stage_receipt_file(executable_path, report_path.parent)
     inspection = inspect_windows_pe(executable_path)
     native, oracle = _observe(source_path, executable_path)
     corpus = _run_native_corpus()
@@ -231,7 +236,10 @@ def build_windows_evidence(
             "stderr_hex": oracle.stderr.hex(),
         },
         "native_corpus": {
-            "path": _relative_or_absolute(Path(corpus["path"]), report_path.parent),
+            "path": _relative_or_absolute(
+                _stage_receipt_file(Path(corpus["path"]), report_path.parent),
+                report_path.parent,
+            ),
             "sha256": corpus["sha256"],
             "exit_code": corpus["exit_code"],
             "test_count": corpus["test_count"],
@@ -263,11 +271,62 @@ def _recorded_process(record: Any, label: str) -> subprocess.CompletedProcess[by
     return subprocess.CompletedProcess((), record["exit_code"], stdout, stderr)
 
 
+_MAX_ARTIFACT_BYTES = 256 * 1024 * 1024  # cap for passive inspection of untrusted receipts
+
+
+def _resolve_receipt_path(relative: str, start: Path, label: str) -> Path:
+    """Resolve a receipt-referenced path, confined to the receipt's directory.
+
+    Receipts are untrusted: a referenced path must stay inside the directory
+    holding the receipt (no absolute paths, no ``..`` traversal), otherwise the
+    loader would hash and read arbitrary attacker-selected files.
+    """
+    if not isinstance(relative, str) or not relative:
+        raise NativeBuildError(f"native evidence does not identify its {label}")
+    candidate = Path(relative)
+    if candidate.is_absolute() or ".." in candidate.parts:
+        raise NativeBuildError(f"native evidence {label} path escapes the receipt directory")
+    resolved = (start / candidate).resolve()
+    try:
+        resolved.relative_to(start)
+    except ValueError as error:
+        raise NativeBuildError(f"native evidence {label} path escapes the receipt directory") from error
+    return resolved
+
+
+def _stage_receipt_file(path: Path, receipt_dir: Path) -> Path:
+    """Copy ``path`` into the receipt directory when it lives outside it.
+
+    ``load_windows_evidence`` confines receipt-referenced paths to the
+    receipt's directory, so generation must stage external files there to
+    keep the receipt passively loadable. Files already inside are used
+    as-is; a name collision with different content gets a numeric suffix.
+    """
+    resolved = path.resolve()
+    try:
+        resolved.relative_to(receipt_dir)
+        return resolved
+    except ValueError:
+        pass
+    receipt_dir.mkdir(parents=True, exist_ok=True)
+    candidate = receipt_dir / resolved.name
+    counter = 1
+    while candidate.exists() and _sha256(candidate) != _sha256(resolved):
+        candidate = receipt_dir / f"{resolved.stem}.{counter}{resolved.suffix}"
+        counter += 1
+    if not candidate.exists():
+        shutil.copy2(resolved, candidate)
+    return candidate
+
+
 def load_windows_evidence(report: str | Path) -> VerifiedWindowsEvidence:
     """Validate recorded consistency without replay or provenance claims."""
 
     report_path = Path(report).resolve()
-    receipt = json.loads(report_path.read_text(encoding="utf-8"))
+    try:
+        receipt = json.loads(report_path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise NativeBuildError(f"native evidence receipt is not valid JSON: {error}") from error
     if not isinstance(receipt, dict):
         raise NativeBuildError("invalid native evidence receipt")
     if receipt.get("schema") != "piton-native-subset-evidence-v1":
@@ -276,12 +335,11 @@ def load_windows_evidence(report: str | Path) -> VerifiedWindowsEvidence:
     artifact = receipt.get("artifact")
     if not isinstance(artifact, dict):
         raise NativeBuildError("native evidence artifact record is invalid")
-    relative_path = artifact.get("path")
-    if not isinstance(relative_path, str) or not relative_path:
-        raise NativeBuildError("native evidence does not identify its artifact")
-    artifact_path = (report_path.parent / relative_path).resolve()
+    artifact_path = _resolve_receipt_path(artifact.get("path"), report_path.parent, "artifact")
     if not artifact_path.is_file():
         raise NativeBuildError(f"native evidence artifact is missing: {artifact_path}")
+    if artifact_path.stat().st_size > _MAX_ARTIFACT_BYTES:
+        raise NativeBuildError("native evidence artifact exceeds the passive inspection size cap")
     if _sha256(artifact_path) != artifact.get("sha256"):
         raise NativeBuildError("native evidence artifact SHA-256 mismatch")
 
@@ -304,10 +362,7 @@ def load_windows_evidence(report: str | Path) -> VerifiedWindowsEvidence:
     source = receipt.get("source")
     if not isinstance(source, dict):
         raise NativeBuildError("native evidence source record is invalid")
-    source_relative_path = source.get("path")
-    if not isinstance(source_relative_path, str) or not source_relative_path:
-        raise NativeBuildError("native evidence does not identify its source")
-    source_path = (report_path.parent / source_relative_path).resolve()
+    source_path = _resolve_receipt_path(source.get("path"), report_path.parent, "source")
     if not source_path.is_file():
         raise NativeBuildError(f"native evidence source is missing: {source_path}")
     if _sha256(source_path) != source.get("sha256"):
@@ -316,10 +371,7 @@ def load_windows_evidence(report: str | Path) -> VerifiedWindowsEvidence:
     corpus_record = receipt.get("native_corpus")
     if not isinstance(corpus_record, dict):
         raise NativeBuildError("native evidence corpus record is invalid")
-    corpus_relative_path = corpus_record.get("path")
-    if not isinstance(corpus_relative_path, str) or not corpus_relative_path:
-        raise NativeBuildError("native evidence does not identify its corpus")
-    corpus_path = (report_path.parent / corpus_relative_path).resolve()
+    corpus_path = _resolve_receipt_path(corpus_record.get("path"), report_path.parent, "corpus")
     if not corpus_path.is_file() or _sha256(corpus_path) != corpus_record.get("sha256"):
         raise NativeBuildError("native evidence corpus SHA-256 mismatch")
 
