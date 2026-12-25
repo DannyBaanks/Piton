@@ -62,7 +62,8 @@ segundo conserva abiertos runtime, objetos, excepciones, async y stdlib amplios.
 > ```
 >
 > `NOT_DEMONSTRATED` en la primera línea es correcto sin receipt: el
-> milestone solo pasa con `--native-receipt receipt.json` verificado.
+> milestone solo pasa con `--native-receipt receipt.json` validado pasivamente.
+> La carga no reproduce código ni autentica la procedencia del recibo.
 
 ## Verificación Linux y máquina limpia
 

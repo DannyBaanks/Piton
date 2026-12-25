@@ -26,7 +26,7 @@ compilar, inspeccionar y diagnosticar el lenguaje sin conocer el repo.
 | `pi repl` | REPL CPython con banner del engine real |
 | `pi test [rutas...]` | passthrough a pytest |
 | `pi corpus` | corpus diferencial (flags actuales) |
-| `pi evidence [--receipt R] [--format summary\|markdown\|json]` | wrapper del dashboard |
+| `pi evidence [--receipt R] [--format summary\|markdown\|json]` | carga pasiva del recibo; no reproduce código ni autentica procedencia |
 | `pi targets` | targets nativos y estado de toolchain |
 | `pi doctor` | diagnóstico del entorno del compilador |
 | `pi version` / `pi --version` / `pi -V` | misma fuente `piton.__version__` |
