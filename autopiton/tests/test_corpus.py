@@ -1,6 +1,7 @@
 """Corpus persistence tests: dedup, signatures, JSONL runs, replay history."""
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -174,6 +175,78 @@ class CorpusTests(unittest.TestCase):
         by_path = self.manager.load_case(str(payload_path))
         self.assertEqual(by_id["source"], source)
         self.assertEqual(by_path["result"]["classification"], "EQUIV")
+
+    @unittest.skipUnless(hasattr(os, "symlink"), "symlinks are unavailable")
+    def test_case_artifact_symlinks_are_rejected(self):
+        self.manager.cases_dir.mkdir(parents=True)
+        for suffix in (".json", ".py"):
+            with self.subTest(suffix=suffix):
+                source = f"print({suffix!r})\n"
+                comparison = fake_comparison(
+                    source, Classification.EQUIV, piton_executed=True
+                )
+                case_id = self.manager.case_id_for(source)
+                destination = self.manager.cases_dir / f"{case_id}{suffix}"
+                outside = Path(self.tmp.name) / f"outside-{suffix[1:]}"
+                outside.write_text("sentinel\n", encoding="utf-8")
+                destination.symlink_to(outside)
+
+                with self.assertRaises(OSError):
+                    self.register(comparison)
+
+                self.assertEqual(outside.read_text(encoding="utf-8"), "sentinel\n")
+                self.assertTrue(destination.is_symlink())
+
+    @unittest.skipUnless(hasattr(os, "symlink"), "symlinks are unavailable")
+    def test_predictable_json_temp_symlink_is_ignored(self):
+        self.manager.cases_dir.mkdir(parents=True)
+        outside = Path(self.tmp.name) / "outside-temp"
+        outside.write_text("sentinel\n", encoding="utf-8")
+        comparison = fake_comparison(
+            "print('safe temp')\n", Classification.EQUIV, piton_executed=True
+        )
+        case_id = self.manager.case_id_for(comparison.source_code)
+        predictable_temp = self.manager.case_path(case_id).with_suffix(".json.tmp")
+        predictable_temp.symlink_to(outside)
+
+        registered = self.register(comparison)
+
+        self.assertEqual(outside.read_text(encoding="utf-8"), "sentinel\n")
+        self.assertTrue(predictable_temp.is_symlink())
+        self.assertEqual(registered, case_id)
+        self.assertEqual(self.manager.load_case(registered)["source"], comparison.source_code)
+
+    @unittest.skipUnless(hasattr(os, "symlink"), "symlinks are unavailable")
+    def test_symlinked_cases_directory_is_rejected(self):
+        # os.symlink exige que el padre del enlace exista: creamos cases_dir
+        # real y lo sustituimos por el symlink a un directorio externo.
+        self.manager.cases_dir.mkdir(parents=True)
+        outside = Path(self.tmp.name) / "outside-cases"
+        outside.mkdir()
+        self.manager.cases_dir.rmdir()
+        self.manager.cases_dir.symlink_to(outside, target_is_directory=True)
+        comparison = fake_comparison(
+            "print('directory')\n", Classification.EQUIV, piton_executed=True
+        )
+
+        with self.assertRaises(OSError):
+            self.register(comparison)
+
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_non_regular_case_destination_is_rejected(self):
+        source = "print('directory target')\n"
+        comparison = fake_comparison(
+            source, Classification.EQUIV, piton_executed=True
+        )
+        case_id = self.manager.case_id_for(source)
+        destination = self.manager.cases_dir / f"{case_id}.py"
+        destination.mkdir(parents=True)
+
+        with self.assertRaises(OSError):
+            self.register(comparison)
+
+        self.assertTrue(destination.is_dir())
 
     def test_nondeterminism_is_flagged(self):
         source = "print(1)\n"

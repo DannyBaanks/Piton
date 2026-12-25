@@ -17,11 +17,14 @@ Layout (under the ``autopiton`` package directory):
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import platform
 import re
+import secrets
+import stat
 import subprocess
 import sys
 import time
@@ -176,24 +179,186 @@ def git_provenance(repo_root: Optional[Path]) -> Dict[str, Any]:
     return info
 
 
-def _write_json(path: Path, payload: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+def _require_directory(path: Path) -> None:
+    """Reject symlinks and other non-directory persistence components."""
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        raise FileNotFoundError(errno.ENOENT, "persistence directory is missing", path)
+    if not stat.S_ISDIR(mode):
+        raise NotADirectoryError(
+            errno.ENOTDIR, "refusing non-directory persistence component", path
+        )
+
+
+def _prepare_directory(directory: Path, root: Path) -> Tuple[Path, Optional[int]]:
+    """Create and open *directory* without following entries below *root*.
+
+    POSIX writes retain a directory descriptor so later file operations cannot
+    be redirected by replacing a checked pathname. Other platforms still walk
+    each component with ``lstat`` and use exclusive temporary creation below.
+    """
+    root = root.absolute()
+    directory = directory.absolute()
+    try:
+        relative = directory.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(f"persistence path escapes root: {directory}") from exc
+
+    root.mkdir(parents=True, exist_ok=True)
+    _require_directory(root)
+    resolved_root = root.resolve(strict=True)
+
+    if (
+        os.name == "posix"
+        and hasattr(os, "O_DIRECTORY")
+        and hasattr(os, "O_NOFOLLOW")
+    ):
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        directory_fd = os.open(root, flags)
+        try:
+            for part in relative.parts:
+                try:
+                    os.mkdir(part, dir_fd=directory_fd)
+                except FileExistsError:
+                    pass
+                next_fd = os.open(part, flags, dir_fd=directory_fd)
+                try:
+                    if not stat.S_ISDIR(os.fstat(next_fd).st_mode):
+                        raise NotADirectoryError(
+                            errno.ENOTDIR,
+                            "refusing non-directory persistence component",
+                            str(directory / part),
+                        )
+                except Exception:
+                    os.close(next_fd)
+                    raise
+                os.close(directory_fd)
+                directory_fd = next_fd
+
+            resolved = directory.resolve(strict=True)
+            try:
+                resolved.relative_to(resolved_root)
+            except ValueError as exc:
+                raise ValueError(f"persistence path escapes root: {directory}") from exc
+            return resolved, directory_fd
+        except Exception:
+            os.close(directory_fd)
+            raise
+
+    current = root
+    for part in relative.parts:
+        current /= part
+        try:
+            current.mkdir()
+        except FileExistsError:
+            pass
+        _require_directory(current)
+    resolved = directory.resolve(strict=True)
+    try:
+        resolved.relative_to(resolved_root)
+    except ValueError as exc:
+        raise ValueError(f"persistence path escapes root: {directory}") from exc
+    return resolved, None
+
+
+def _require_regular_or_missing(
+    path: Path, *, directory_fd: Optional[int] = None
+) -> None:
+    """Reject a destination that exists as a symlink or non-regular file."""
+    try:
+        if directory_fd is None:
+            mode = path.lstat().st_mode
+        else:
+            mode = os.stat(
+                path.name, dir_fd=directory_fd, follow_symlinks=False
+            ).st_mode
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(mode):
+        raise OSError(errno.EINVAL, "refusing non-regular persistence file", path)
+
+
+def _temporary_name(target_name: str) -> str:
+    return f".{target_name}.{secrets.token_hex(16)}.tmp"
+
+
+def _atomic_write_text(path: Path, content: str, *, root: Path) -> None:
+    """Atomically write text without following repository-controlled links."""
+    directory, directory_fd = _prepare_directory(path.parent, root)
+    target = directory / path.name
+    temp_name: Optional[str] = None
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+
+    try:
+        _require_regular_or_missing(target, directory_fd=directory_fd)
+        for _ in range(128):
+            candidate = _temporary_name(path.name)
+            try:
+                if directory_fd is None:
+                    file_fd = os.open(directory / candidate, flags, 0o666)
+                else:
+                    file_fd = os.open(candidate, flags, 0o666, dir_fd=directory_fd)
+            except FileExistsError:
+                continue
+            temp_name = candidate
+            break
+        else:
+            raise FileExistsError(errno.EEXIST, "could not create temporary file", path)
+
+        with os.fdopen(file_fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+
+        _require_regular_or_missing(target, directory_fd=directory_fd)
+        if directory_fd is None:
+            os.replace(directory / temp_name, target)
+        else:
+            os.replace(
+                temp_name,
+                path.name,
+                src_dir_fd=directory_fd,
+                dst_dir_fd=directory_fd,
+            )
+        temp_name = None
+    finally:
+        if temp_name is not None:
+            try:
+                if directory_fd is None:
+                    os.unlink(directory / temp_name)
+                else:
+                    os.unlink(temp_name, dir_fd=directory_fd)
+            except FileNotFoundError:
+                pass
+        if directory_fd is not None:
+            os.close(directory_fd)
+
+
+def _write_json(path: Path, payload: Any, *, root: Optional[Path] = None) -> None:
+    _atomic_write_text(
+        path,
+        json.dumps(payload, indent=2, sort_keys=True) + "\n",
+        root=root if root is not None else path.parent,
+    )
 
 
 class RunWriter:
     """Append-only JSONL writer for one comparison run."""
 
-    def __init__(self, path: Path, meta: Dict[str, Any]):
+    def __init__(
+        self, path: Path, meta: Dict[str, Any], root: Optional[Path] = None
+    ):
         self.path = path
+        self.root = root if root is not None else path
         self.meta = meta
         self.results_path = path / "results.jsonl"
         self._started = time.monotonic()
-        path.mkdir(parents=True, exist_ok=True)
-        _write_json(path / "meta.json", meta)
-        self.results_path.write_text("", encoding="utf-8")
+        _write_json(path / "meta.json", meta, root=self.root)
+        _atomic_write_text(self.results_path, "", root=self.root)
 
     @property
     def run_id(self) -> str:
@@ -214,7 +379,7 @@ class RunWriter:
             "classification_counts": counts,
             "programs_executed": sum(counts.values()),
         }
-        _write_json(self.path / "summary.json", payload)
+        _write_json(self.path / "summary.json", payload, root=self.root)
         return payload
 
 
@@ -244,7 +409,7 @@ class CorpusManager:
 
     def save_index(self, index: Dict[str, Any]) -> None:
         index["updated_at"] = utc_now()
-        _write_json(self.index_path, index)
+        _write_json(self.index_path, index, root=self.root)
 
     # ----------------------------------------------------------- environment
 
@@ -293,7 +458,7 @@ class CorpusManager:
             "notes": notes,
             "corpus_version": CORPUS_VERSION,
         }
-        return RunWriter(self.runs_dir / run_id, meta)
+        return RunWriter(self.runs_dir / run_id, meta, self.root)
 
     # ------------------------------------------------------------------ cases
 
@@ -357,9 +522,11 @@ class CorpusManager:
                 "run_id": run_id,
                 "created_at": now,
                 "result": comparison.to_dict(),
-            })
-            (self.cases_dir / f"{case_id}.py").write_text(
-                comparison.source_code + "\n", encoding="utf-8"
+            }, root=self.root)
+            _atomic_write_text(
+                self.cases_dir / f"{case_id}.py",
+                comparison.source_code + "\n",
+                root=self.root,
             )
         else:
             entry["last_seen_at"] = now
@@ -419,7 +586,7 @@ class CorpusManager:
 
     def record_minimization(self, case_id: str, payload: Dict[str, Any]) -> Path:
         path = self.cases_dir / f"{case_id}.minimization.json"
-        _write_json(path, payload)
+        _write_json(path, payload, root=self.root)
         index = self.load_index()
         entry = index["cases"].get(case_id)
         if entry is not None:
