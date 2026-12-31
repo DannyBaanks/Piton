@@ -12,6 +12,12 @@ from piton import call_arity as arity_messages
 
 _ZERO_ARG_SUPER = "__piton_zero_arg_super__"
 
+# Keep the literal-concatenation peephole bounded while retaining the stdlib
+# compatibility case documented by ConcatChainGatesV1 (17,254 additions in a
+# 1.3 MiB source file). Chains beyond either ceiling stay as ordinary MIR.
+_STR_CONCAT_FOLD_MAX_PARTS = 20_000
+_STR_CONCAT_FOLD_MAX_BYTES = 2 * 1024 * 1024
+
 # Special methods whose decorated class attribute is reachable through the
 # runtime dispatch hooks (repr/str/len/hash/comparisons/truth). Each one gets a
 # forwarder under its dispatch symbol, see _lower_decorated_dunder_forwarder.
@@ -1984,30 +1990,132 @@ class MIRLowerer:
 
     @staticmethod
     def _fold_str_concat(function: MIRFunction) -> None:
-        """STR_CONCAT_FOLD_V1: pliega `const + const` (str) en un solo const.
+        """Fold bounded all-literal string chains without retaining prefixes.
 
-        Reemplaza la instruccion `binary(+, l, r)` por `const(folded)` y
-        registra el resultado para que la concatenacion siguiente tambien se
-        pliegue (la cadena es izquierda, asi que un unico recorrido basta)."""
-        consts: dict[str, Any] = {}
+        Build a compact description for each eligible chain, join its leaves
+        once at the maximal root, and remove one-use inputs and intermediate
+        binary instructions. This keeps retained MIR and folding work linear
+        in the literal input. A chain that exceeds either resource budget is
+        left as ordinary MIR rather than materializing cumulative constants.
+        """
+        definitions = {
+            instruction.result
+            for block in function.blocks
+            for instruction in block.instructions
+            if instruction.result is not None
+        }
+        uses = {result: 0 for result in definitions}
+
+        # Count references across the whole function so removing a chain input
+        # cannot invalidate a use in another instruction or block. Const args
+        # are literal data, not SSA references, even when they look like `%0`.
         for block in function.blocks:
-            for index, instruction in enumerate(block.instructions):
+            for instruction in block.instructions:
                 if instruction.op == "const":
-                    consts[instruction.result] = instruction.args[0]
-                elif (
+                    continue
+                pending = list(instruction.args)
+                while pending:
+                    value = pending.pop()
+                    if isinstance(value, str):
+                        if value in uses:
+                            uses[value] += 1
+                    elif isinstance(value, (list, tuple)):
+                        pending.extend(value)
+
+        for block in function.blocks:
+            literals: dict[str, str] = {}
+            locations: dict[str, int] = {}
+            # result -> (part count, cumulative UTF-8 bytes)
+            chains: dict[str, tuple[int, int]] = {}
+            # result -> (instruction index, left result, right result)
+            concats: dict[str, tuple[int, str, str]] = {}
+            internal_concats: set[str] = set()
+
+            for index, instruction in enumerate(block.instructions):
+                result = instruction.result
+                if result is None:
+                    continue
+                locations[result] = index
+                if (
+                    instruction.op == "const"
+                    and instruction.args
+                    and isinstance(instruction.args[0], str)
+                ):
+                    value = instruction.args[0]
+                    literals[result] = value
+                    chains[result] = (
+                        1,
+                        len(value.encode("utf-8", errors="surrogatepass")),
+                    )
+                    continue
+                if (
                     instruction.op == "binary"
                     and len(instruction.args) >= 3
                     and instruction.args[0] == "+"
+                    and not (
+                        len(instruction.args) >= 5
+                        and instruction.args[4] == "aug"
+                    )
                 ):
-                    left, right = instruction.args[1], instruction.args[2]
-                    if isinstance(consts.get(left), str) and isinstance(consts.get(right), str):
-                        folded = consts[left] + consts[right]
-                        # La instruccion es frozen: se reemplaza conservando
-                        # efectos/token (binary y const son PURE).
-                        block.instructions[index] = replace(
-                            instruction, op="const", args=(folded,)
-                        )
-                        consts[instruction.result] = folded
+                    left, right = instruction.args[1:3]
+                    left_chain = chains.get(left)
+                    right_chain = chains.get(right)
+                    if left_chain is None or right_chain is None:
+                        continue
+                    # A binary child with another consumer must remain a
+                    # separately materialized value, so stop this chain there.
+                    if any(
+                        operand in concats and uses.get(operand) != 1
+                        for operand in (left, right)
+                    ):
+                        continue
+                    part_count = left_chain[0] + right_chain[0]
+                    byte_count = left_chain[1] + right_chain[1]
+                    if (
+                        part_count > _STR_CONCAT_FOLD_MAX_PARTS
+                        or byte_count > _STR_CONCAT_FOLD_MAX_BYTES
+                    ):
+                        continue
+                    chains[result] = (part_count, byte_count)
+                    concats[result] = (index, left, right)
+                    if left in concats:
+                        internal_concats.add(left)
+                    if right in concats:
+                        internal_concats.add(right)
+
+            replacements: dict[int, MIRInstruction] = {}
+            remove: set[int] = set()
+            for root in (result for result in concats if result not in internal_concats):
+                root_index = concats[root][0]
+                parts: list[str] = []
+                pending = [root]
+                while pending:
+                    value = pending.pop()
+                    concat = concats.get(value)
+                    if concat is not None:
+                        concat_index, left, right = concat
+                        if value != root:
+                            remove.add(concat_index)
+                        pending.extend((right, left))
+                        continue
+                    parts.append(literals[value])
+                    if uses.get(value) == 1:
+                        remove.add(locations[value])
+
+                # MIRInstruction is frozen: replace the maximal root while
+                # preserving its effect metadata and externally used result.
+                replacements[root_index] = replace(
+                    block.instructions[root_index],
+                    op="const",
+                    args=("".join(parts),),
+                )
+
+            if replacements:
+                block.instructions = [
+                    replacements.get(index, instruction)
+                    for index, instruction in enumerate(block.instructions)
+                    if index not in remove
+                ]
 
     def _collect_json_aliases(self, hir) -> None:
         """JSON_VALUE_ALIAS_V2: `f = json.X` (o `f = X` con X de `desde json importar`)
@@ -3199,8 +3307,9 @@ class MIRLowerer:
             builder = _Builder("<module>")
             self._lower_statement(builder, hir)
             self.functions.append(builder.function)
-        # STR_CONCAT_FOLD_V1: `'a' + 'b' + ...` con TODOS los operandos
-        # literales se pliega en UN constante, como el peephole de CPython.
+        # STR_CONCAT_FOLD_V2: `'a' + 'b' + ...` con TODOS los operandos
+        # literales se pliega en UN constante dentro de los limites de partes
+        # y bytes, como el peephole de CPython.
         # Sin esto, una cadena larga se concatena en runtime contra el buffer
         # fijo de 64 KB (piton_concat_buf) con coste cuadratico y termina en
         # SIGSEGV: pydoc_data/topics.py tiene 17.254 concatenaciones en una
