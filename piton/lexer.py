@@ -201,9 +201,14 @@ SIMPLE_REGEX = [(tt, re.compile(pat)) for tt, pat in SIMPLE_PATTERNS]
 # Palabras que pueden empezar un número
 NUMBER_START = set("0123456789")
 
-# Identificador: ASCII letter/underscore + alnum/underscore
-# Para Unicode completo se necesitaría el módulo `regex`
-IDENTIFIER_RE = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*")
+# Los identificadores nativos son ASCII. Estas dos funciones son la única
+# política usada tanto para despachar como para consumir un nombre.
+def _is_identifier_start(ch: str) -> bool:
+    return ch == "_" or (ch.isascii() and ch.isalpha())
+
+
+def _is_identifier_continue(ch: str) -> bool:
+    return _is_identifier_start(ch) or (ch.isascii() and ch.isdigit())
 
 
 def _word_char_after(source: str, index: int) -> bool:
@@ -213,8 +218,7 @@ def _word_char_after(source: str, index: int) -> bool:
     un nombre ('no enum_class' -> NO + NAME(enum_class), no NOT_IN)."""
     if index >= len(source):
         return False
-    ch = source[index]
-    return ch == "_" or ch.isalnum()
+    return _is_identifier_continue(source[index])
 
 
 class Lexer:
@@ -233,14 +237,34 @@ class Lexer:
 
     def tokenize(self) -> list[Token]:
         tokens = []
+        # Cada carácter puede producir como máximo un token que avanza y un
+        # DEDENT pendiente; el margen adicional cubre ENDMARKER.
+        token_budget = max(1, len(self.source) * 2 + 1)
         while self.pos < len(self.source):
+            state_before = (self.pos, self.pending_dedents)
             tok = self._next_token()
+            if (self.pos, self.pending_dedents) == state_before:
+                raise RuntimeError(
+                    f"El lexer no avanzó en {self.filename}:{self.line}:{self.col}"
+                )
             if tok:
+                if len(tokens) >= token_budget:
+                    raise RuntimeError(
+                        f"El lexer excedió el presupuesto de tokens en {self.filename}"
+                    )
                 tokens.append(tok)
         # Emitir DEDENTS finales
         while len(self.indent_stack) > 1:
+            if len(tokens) >= token_budget:
+                raise RuntimeError(
+                    f"El lexer excedió el presupuesto de tokens en {self.filename}"
+                )
             tokens.append(self._make_dedent())
             self.indent_stack.pop()
+        if len(tokens) >= token_budget:
+            raise RuntimeError(
+                f"El lexer excedió el presupuesto de tokens en {self.filename}"
+            )
         tokens.append(Token(TokenType.ENDMARKER, "", self.line, self.col, self.pos, self.pos))
         return tokens
 
@@ -331,7 +355,7 @@ class Lexer:
                 return self._read_number()
 
             # IDENTIFICADOR / KEYWORD
-            if ch.isalpha() or ch == "_":
+            if _is_identifier_start(ch):
                 return self._read_identifier()
 
             # OPERADORES Y PUNTUACIÓN
@@ -435,10 +459,8 @@ class Lexer:
 
     def _read_identifier(self) -> Token:
         start = self.pos
-        match = IDENTIFIER_RE.match(self.source, self.pos)
-        if match:
-            self.pos = match.end()
-            self.col += match.end() - match.start()
+        while _is_identifier_continue(self._peek()):
+            self._advance()
         value = self.source[start:self.pos]
 
         # Operadores de comparación que son keywords en Python
