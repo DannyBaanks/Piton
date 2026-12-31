@@ -6,9 +6,12 @@ Run from the PITON repository root:
     python3 -m unittest autopiton.tests.test_sandbox -v
 """
 
+import hashlib
 import json
 import os
+from pathlib import Path
 import subprocess
+import tempfile
 import time
 import unittest
 
@@ -141,6 +144,42 @@ class SandboxCanaries(unittest.TestCase):
         entry = result.fs_created[0]
         self.assertEqual(entry["path"], "out.txt")
         self.assertEqual(entry["size"], 4)
+        self.assertEqual(entry["sha256"], hashlib.sha256(b"data").hexdigest())
+        self.assertIsNone(result.sandbox_error)
+
+    def test_h2_filesystem_symlink_is_rejected_without_following(self):
+        with tempfile.TemporaryDirectory() as outside:
+            secret = Path(outside) / "secret.txt"
+            secret.write_bytes(b"host-only-data")
+            secret_digest = hashlib.sha256(secret.read_bytes()).hexdigest()
+            with Sandbox(SandboxConfig(timeout_seconds=5)) as sandbox:
+                result = sandbox.run_cpython(
+                    "import os\n"
+                    f"os.symlink({str(secret)!r}, 'leak.txt')\n"
+                )
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(result.fs_created, [])
+        self.assertIn("symbolic link rejected", result.sandbox_error or "")
+        self.assertNotIn(secret_digest, json.dumps(result.to_dict()))
+
+    def test_h3_filesystem_file_count_is_bounded(self):
+        config = SandboxConfig(timeout_seconds=5, max_fs_files=1)
+        with Sandbox(config) as sandbox:
+            result = sandbox.run_cpython(
+                "open('one.txt', 'w').write('1')\n"
+                "open('two.txt', 'w').write('2')\n"
+            )
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(result.fs_created, [])
+        self.assertIn("file-count limit exceeded", result.sandbox_error or "")
+
+    def test_h4_filesystem_aggregate_bytes_are_bounded(self):
+        config = SandboxConfig(timeout_seconds=5, max_fs_bytes=3)
+        with Sandbox(config) as sandbox:
+            result = sandbox.run_cpython("open('out.txt', 'w').write('data')\n")
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(result.fs_created, [])
+        self.assertIn("aggregate filesystem audit limit exceeded", result.sandbox_error or "")
 
     def test_i_output_is_truncated(self):
         config = SandboxConfig(timeout_seconds=5, max_output_bytes=1000)
