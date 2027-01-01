@@ -36,6 +36,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from .comparator import Classification, ComparisonResult
 
 CORPUS_VERSION = 1
+_CASE_ID_RE = re.compile(r"^case-[0-9a-f]{16}$")
 
 DIVERGENCE_CLASSES = {
     Classification.DIVERGENT.value,
@@ -585,7 +586,12 @@ class CorpusManager:
         self.save_index(index)
 
     def record_minimization(self, case_id: str, payload: Dict[str, Any]) -> Path:
+        if not isinstance(case_id, str) or _CASE_ID_RE.fullmatch(case_id) is None:
+            raise ValueError(f"invalid case ID: {case_id!r}")
         path = self.cases_dir / f"{case_id}.minimization.json"
+        cases_dir = self.cases_dir.resolve(strict=False)
+        if path.resolve(strict=False).parent != cases_dir:
+            raise ValueError("minimization report must be a direct child of cases directory")
         _write_json(path, payload, root=self.root)
         index = self.load_index()
         entry = index["cases"].get(case_id)
