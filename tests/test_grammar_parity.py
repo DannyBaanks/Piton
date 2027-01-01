@@ -2534,6 +2534,79 @@ class ConcatChainGatesV1(unittest.TestCase):
         parts = "+".join(f"'s{i}'" for i in range(600))
         _assert_matches(self, f"x = {parts}\nimprimir (len (x ))\n")
 
+    def test_concat_fold_retains_only_final_literal(self):
+        from piton.mir import lower_hir_to_mir
+
+        values = [f"s{i}" for i in range(600)]
+        source = "x = " + "+".join(repr(value) for value in values) + "\n"
+        module = lower_hir_to_mir(lower_cst_to_hir(parse(source)))
+        instructions = [
+            instruction
+            for function in module.functions
+            for block in function.blocks
+            for instruction in block.instructions
+        ]
+        self.assertEqual(
+            [
+                instruction.args[0]
+                for instruction in instructions
+                if instruction.op == "const"
+                and instruction.args
+                and isinstance(instruction.args[0], str)
+                and instruction.args[0].startswith("s")
+                and instruction.args[0][1:2].isdigit()
+            ],
+            ["".join(values)],
+        )
+        self.assertFalse(
+            any(
+                instruction.op == "binary" and instruction.args[0] == "+"
+                for instruction in instructions
+            )
+        )
+
+    def test_concat_fold_stops_at_part_budget(self):
+        from unittest import mock
+        import piton.mir as mir
+
+        function = mir.MIRFunction(
+            "budget_parts",
+            blocks=[mir.MIRBlock("entry", [
+                mir.MIRInstruction("const", ("a",), "%0"),
+                mir.MIRInstruction("const", ("b",), "%1"),
+                mir.MIRInstruction("binary", ("+", "%0", "%1"), "%2"),
+                mir.MIRInstruction("const", ("c",), "%3"),
+                mir.MIRInstruction("binary", ("+", "%2", "%3"), "%4"),
+            ])],
+        )
+        with mock.patch.object(mir, "_STR_CONCAT_FOLD_MAX_PARTS", 2):
+            mir.MIRLowerer._fold_str_concat(function)
+        self.assertEqual(
+            [(item.op, item.args, item.result) for item in function.blocks[0].instructions],
+            [
+                ("const", ("ab",), "%2"),
+                ("const", ("c",), "%3"),
+                ("binary", ("+", "%2", "%3"), "%4"),
+            ],
+        )
+
+    def test_concat_fold_stops_at_byte_budget(self):
+        from unittest import mock
+        import piton.mir as mir
+
+        original = [
+            mir.MIRInstruction("const", ("aa",), "%0"),
+            mir.MIRInstruction("const", ("b",), "%1"),
+            mir.MIRInstruction("binary", ("+", "%0", "%1"), "%2"),
+        ]
+        function = mir.MIRFunction(
+            "budget_bytes",
+            blocks=[mir.MIRBlock("entry", list(original))],
+        )
+        with mock.patch.object(mir, "_STR_CONCAT_FOLD_MAX_BYTES", 2):
+            mir.MIRLowerer._fold_str_concat(function)
+        self.assertEqual(function.blocks[0].instructions, original)
+
     def test_long_sum_chain_still_folds(self):
         parts = "+".join(str(i) for i in range(1, 400))
         _assert_matches(self, f"imprimir ({parts})\n")
