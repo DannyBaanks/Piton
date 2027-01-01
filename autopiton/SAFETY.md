@@ -43,8 +43,13 @@ which made `clone` fail with EAGAIN before the user namespace existed):
 - On timeout the whole process **group** is `SIGKILL`ed (`start_new_session=True`
   + `os.killpg`), so child processes die with the parent.
 - Workdir is `tempfile.mkdtemp` and removed on context exit (`keep_workdir=False`).
-- Every file the program leaves in `/work` (excluding its own inputs) is hashed
-  into `fs_created` for the audit trail.
+- Regular files the program leaves in `/work` (excluding its own inputs) are
+  opened relative to trusted directory descriptors with `O_NOFOLLOW`, verified
+  with `fstat`, and streamed into `fs_created` for the audit trail. Symbolic
+  links and other non-regular entries fail the audit without being opened.
+- Filesystem auditing is bounded by per-file, aggregate-byte, file-count,
+  entry-count, nesting, and wall-clock limits. Exceeding any limit fails the
+  sandbox result explicitly instead of returning a partial audit trail.
 
 ## Isolation canaries (A–J, all run through the real bwrap sandbox)
 
@@ -63,6 +68,9 @@ There is no mocked execution path. `tests/test_sandbox.py`:
 | F | spawned `sleep 54321` left no survivor after timeout | `test_f_process_tree_is_killed_on_timeout` |
 | G | host env cleared to the fixed allow-list | `test_g_environment_is_cleared` |
 | H | filesystem side effects recorded | `test_h_filesystem_changes_are_recorded` |
+| H2 | host-targeting symlink rejected without a digest | `test_h2_filesystem_symlink_is_rejected_without_following` |
+| H3 | filesystem file count bounded | `test_h3_filesystem_file_count_is_bounded` |
+| H4 | filesystem aggregate bytes bounded | `test_h4_filesystem_aggregate_bytes_are_bounded` |
 | I | output bounded at the byte cap | `test_i_output_is_truncated` |
 | J | children run but remain isolated | `test_j_children_are_allowed_but_isolated` |
 

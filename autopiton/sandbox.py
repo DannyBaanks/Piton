@@ -15,6 +15,7 @@ import json
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,10 @@ from typing import Dict, List, Optional
 
 class SandboxUnavailable(RuntimeError):
     """Raised when no verified isolation primitive is available."""
+
+
+class FilesystemAuditError(RuntimeError):
+    """Raised when post-sandbox filesystem effects cannot be audited safely."""
 
 
 _BWRAP = None
@@ -238,6 +243,11 @@ class SandboxConfig:
     max_processes: int = 256
     backend: str = "bwrap"
     keep_workdir: bool = False
+    max_fs_bytes: int = 64_000_000
+    max_fs_files: int = 256
+    max_fs_entries: int = 1024
+    max_fs_depth: int = 64
+    fs_collection_timeout_seconds: float = 2.0
 
 
 class Sandbox:
@@ -434,25 +444,199 @@ class Sandbox:
         result.output_truncated = out_sink.truncated or err_sink.truncated
         lowered = (result.stderr + result.stdout).lower()
         result.memory_exceeded = "memoryerror" in lowered or "out of memory" in lowered
-        result.fs_created = self._collect_fs_changes()
+        try:
+            result.fs_created = self._collect_fs_changes()
+        except FilesystemAuditError as exc:
+            result.sandbox_error = f"FilesystemAuditError: {exc}"
         return result
-    
+
     def _collect_fs_changes(self) -> List[Dict[str, object]]:
-        """Hash every file the program left in the workdir (excluding its inputs)."""
+        """Safely hash bounded regular-file effects without following links."""
+        config = self.config
+        limits = {
+            "file_size_limit_bytes": config.file_size_limit_bytes,
+            "max_fs_bytes": config.max_fs_bytes,
+            "max_fs_files": config.max_fs_files,
+            "max_fs_entries": config.max_fs_entries,
+            "max_fs_depth": config.max_fs_depth,
+        }
+        if any(value < 1 for value in limits.values()):
+            raise FilesystemAuditError("filesystem audit limits must be positive")
+        if config.fs_collection_timeout_seconds <= 0:
+            raise FilesystemAuditError("filesystem audit timeout must be positive")
+        if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
+            raise FilesystemAuditError("safe descriptor-relative file opening is unavailable")
+
         changes: List[Dict[str, object]] = []
-        root = self.workdir
-        for path in sorted(root.rglob("*")):
-            if not path.is_file():
-                continue
-            rel = path.relative_to(root).as_posix()
-            if rel in self._excluded_files:
-                continue
+        deadline = time.monotonic() + config.fs_collection_timeout_seconds
+        entries_seen = 0
+        files_seen = 0
+        bytes_hashed = 0
+        common_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        directory_flags = common_flags | os.O_DIRECTORY
+        file_flags = common_flags | getattr(os, "O_NONBLOCK", 0)
+
+        def check_deadline() -> None:
+            if time.monotonic() >= deadline:
+                raise FilesystemAuditError("filesystem audit exceeded its time limit")
+
+        def close_fd(fd: int) -> None:
             try:
-                st = path.stat()
-                digest = hashlib.sha256(path.read_bytes()).hexdigest()
-            except OSError:
-                continue
-            changes.append({"path": rel, "size": st.st_size, "sha256": digest})
+                os.close(fd)
+            except OSError as exc:
+                raise FilesystemAuditError(
+                    "filesystem audit descriptor could not be closed"
+                ) from exc
+
+        def hash_regular_file(
+            directory_fd: int,
+            name: str,
+            rel: str,
+            listed_stat: os.stat_result,
+        ) -> Dict[str, object]:
+            nonlocal bytes_hashed
+            try:
+                file_fd = os.open(name, file_flags, dir_fd=directory_fd)
+            except OSError as exc:
+                raise FilesystemAuditError(
+                    f"regular file changed before it could be opened: {rel!r}"
+                ) from exc
+            try:
+                opened_stat = os.fstat(file_fd)
+                if not stat.S_ISREG(opened_stat.st_mode):
+                    raise FilesystemAuditError(f"non-regular file rejected: {rel!r}")
+                if (
+                    opened_stat.st_dev != listed_stat.st_dev
+                    or opened_stat.st_ino != listed_stat.st_ino
+                    or opened_stat.st_size != listed_stat.st_size
+                ):
+                    raise FilesystemAuditError(
+                        f"regular file changed while being opened: {rel!r}"
+                    )
+                if opened_stat.st_size > config.file_size_limit_bytes:
+                    raise FilesystemAuditError(f"per-file audit limit exceeded: {rel!r}")
+                if bytes_hashed + opened_stat.st_size > config.max_fs_bytes:
+                    raise FilesystemAuditError("aggregate filesystem audit limit exceeded")
+
+                digest = hashlib.sha256()
+                total = 0
+                while True:
+                    check_deadline()
+                    read_size = min(
+                        65536,
+                        config.file_size_limit_bytes - total + 1,
+                        config.max_fs_bytes - bytes_hashed - total + 1,
+                    )
+                    chunk = os.read(file_fd, read_size)
+                    check_deadline()
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > config.file_size_limit_bytes:
+                        raise FilesystemAuditError(f"per-file audit limit exceeded: {rel!r}")
+                    if bytes_hashed + total > config.max_fs_bytes:
+                        raise FilesystemAuditError("aggregate filesystem audit limit exceeded")
+                    digest.update(chunk)
+
+                final_stat = os.fstat(file_fd)
+                if (
+                    final_stat.st_dev != opened_stat.st_dev
+                    or final_stat.st_ino != opened_stat.st_ino
+                    or final_stat.st_size != opened_stat.st_size
+                    or final_stat.st_mtime_ns != opened_stat.st_mtime_ns
+                    or final_stat.st_ctime_ns != opened_stat.st_ctime_ns
+                    or total != opened_stat.st_size
+                ):
+                    raise FilesystemAuditError(f"regular file changed while hashing: {rel!r}")
+                bytes_hashed += total
+                return {"path": rel, "size": total, "sha256": digest.hexdigest()}
+            except OSError as exc:
+                raise FilesystemAuditError(f"regular file could not be audited: {rel!r}") from exc
+            finally:
+                close_fd(file_fd)
+
+        def visit_directory(directory_fd: int, prefix: str, depth: int) -> None:
+            nonlocal entries_seen, files_seen
+            check_deadline()
+            try:
+                with os.scandir(directory_fd) as entries:
+                    for entry in entries:
+                        check_deadline()
+                        entries_seen += 1
+                        if entries_seen > config.max_fs_entries:
+                            raise FilesystemAuditError("filesystem entry limit exceeded")
+                        rel = f"{prefix}/{entry.name}" if prefix else entry.name
+                        try:
+                            listed_stat = os.stat(
+                                entry.name,
+                                dir_fd=directory_fd,
+                                follow_symlinks=False,
+                            )
+                        except OSError as exc:
+                            raise FilesystemAuditError(
+                                f"filesystem entry changed during audit: {rel!r}"
+                            ) from exc
+
+                        if stat.S_ISLNK(listed_stat.st_mode):
+                            raise FilesystemAuditError(f"symbolic link rejected: {rel!r}")
+                        if stat.S_ISDIR(listed_stat.st_mode):
+                            if depth >= config.max_fs_depth:
+                                raise FilesystemAuditError("filesystem nesting limit exceeded")
+                            try:
+                                child_fd = os.open(
+                                    entry.name,
+                                    directory_flags,
+                                    dir_fd=directory_fd,
+                                )
+                            except OSError as exc:
+                                raise FilesystemAuditError(
+                                    f"directory changed before it could be opened: {rel!r}"
+                                ) from exc
+                            try:
+                                opened_stat = os.fstat(child_fd)
+                                if (
+                                    not stat.S_ISDIR(opened_stat.st_mode)
+                                    or opened_stat.st_dev != listed_stat.st_dev
+                                    or opened_stat.st_ino != listed_stat.st_ino
+                                ):
+                                    raise FilesystemAuditError(
+                                        f"directory changed while being opened: {rel!r}"
+                                    )
+                                visit_directory(child_fd, rel, depth + 1)
+                            finally:
+                                close_fd(child_fd)
+                            continue
+                        if not stat.S_ISREG(listed_stat.st_mode):
+                            raise FilesystemAuditError(f"non-regular file rejected: {rel!r}")
+                        if rel in self._excluded_files:
+                            continue
+
+                        files_seen += 1
+                        if files_seen > config.max_fs_files:
+                            raise FilesystemAuditError("filesystem file-count limit exceeded")
+                        changes.append(
+                            hash_regular_file(directory_fd, entry.name, rel, listed_stat)
+                        )
+            except FilesystemAuditError:
+                raise
+            except OSError as exc:
+                label = prefix or "."
+                raise FilesystemAuditError(
+                    f"directory could not be audited: {label!r}"
+                ) from exc
+
+        try:
+            root_fd = os.open(self.workdir, directory_flags)
+        except OSError as exc:
+            raise FilesystemAuditError("work directory could not be opened safely") from exc
+        try:
+            if not stat.S_ISDIR(os.fstat(root_fd).st_mode):
+                raise FilesystemAuditError("work directory is not a directory")
+            visit_directory(root_fd, "", 0)
+        finally:
+            close_fd(root_fd)
+
+        changes.sort(key=lambda change: str(change["path"]))
         return changes
 
 
