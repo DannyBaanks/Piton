@@ -296,9 +296,34 @@ class CorpusTests(unittest.TestCase):
         self.assertEqual(len(entry["replay_history"]), 1)
         self.assertEqual(entry["replay_history"][0]["classification"], "INVALID_ACCEPTED")
         self.assertEqual(entry["minimization"]["minimized_case_id"], "case-min")
+        self.assertEqual(path.parent.resolve(), self.manager.cases_dir.resolve())
         self.assertTrue(path.is_file())
         payload = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(payload["attempts"], 3)
+
+    def test_minimization_rejects_noncanonical_case_ids_before_writing(self):
+        bad_case_ids = (
+            str(Path(self.tmp.name) / "absolute"),
+            "../parent",
+            "case-0123456789abcdef/child",
+            "case-0123456789abcde",
+        )
+        for case_id in bad_case_ids:
+            with self.subTest(case_id=case_id):
+                with self.assertRaisesRegex(ValueError, "invalid case ID"):
+                    self.manager.record_minimization(case_id, {"case_id": case_id})
+        self.assertFalse(self.manager.cases_dir.exists())
+
+    def test_minimization_rejects_resolved_destination_outside_cases(self):
+        case_id = self.manager.case_id_for("print('outside')\n")
+        outside = Path(self.tmp.name) / "outside.minimization.json"
+        self.manager.cases_dir.mkdir(parents=True)
+        report = self.manager.cases_dir / f"{case_id}.minimization.json"
+        report.symlink_to(outside)
+
+        with self.assertRaisesRegex(ValueError, "direct child"):
+            self.manager.record_minimization(case_id, {"case_id": case_id})
+        self.assertFalse(outside.exists())
 
 
 if __name__ == "__main__":

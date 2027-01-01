@@ -484,7 +484,7 @@ def minimize_command(args):
     _require_sandbox()
     corpus = get_corpus()
     case = corpus.load_case(args.case)
-    case_id = case.get("case_id") or corpus.case_id_for(case["source"])
+    case_id = corpus.case_id_for(case["source"])
     original = case["source"]
     stored = (case.get("result") or {}).get("classification", "?")
 
