@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 import json
 import operator
+import time
 from typing import Any, Dict, List, Optional, Sequence
 
 from piton.hir import Arguments, Assign, Attr, BoolOp, Call, Const, ExceptHandler, FuncDef, HIRKind, HIRNode, If, Keyword, Load, Module, Raise, Return, Store, With
@@ -11,6 +12,34 @@ from piton import call_arity as arity_messages
 
 
 _ZERO_ARG_SUPER = "__piton_zero_arg_super__"
+
+# DEFAULT_CONST_EVAL_BUDGET_V1: constant defaults run in the compiler process,
+# so every source-controlled amplification dimension needs a hard bound before
+# host-Python performs the operation. Per-expression limits stop compact
+# arithmetic bombs; shared limits cover prescan, normal lowering, and imports.
+_CONST_EVAL_MAX_DEPTH = 64
+_CONST_EVAL_MAX_NODES = 256
+_CONST_EVAL_MAX_OPERATIONS = 128
+_CONST_EVAL_MAX_INTEGER_BITS = 8192
+_CONST_EVAL_MAX_POWER_EXPONENT = 4096
+_CONST_EVAL_MAX_SHIFT_COUNT = 8192
+_CONST_EVAL_MAX_REPEAT_COUNT = 1 << 20
+_CONST_EVAL_STRING_BYTE_FACTOR = 6
+_CONST_EVAL_MAX_SEQUENCE_BYTES = 1 << 20
+_CONST_EVAL_MAX_WORK_BYTES = 2 << 20
+_CONST_EVAL_MAX_ELAPSED_NS = 250_000_000
+_CONST_EVAL_TOTAL_NODES = 32_768
+_CONST_EVAL_TOTAL_OPERATIONS = 16_384
+_CONST_EVAL_TOTAL_RETAINED_BYTES = 8 << 20
+_CONST_EVAL_TOTAL_ELAPSED_NS = 2_000_000_000
+
+
+@dataclass(slots=True)
+class _ConstEvalBudget:
+    nodes_left: int = _CONST_EVAL_TOTAL_NODES
+    operations_left: int = _CONST_EVAL_TOTAL_OPERATIONS
+    retained_bytes_left: int = _CONST_EVAL_TOTAL_RETAINED_BYTES
+    elapsed_ns_left: int = _CONST_EVAL_TOTAL_ELAPSED_NS
 
 # Special methods whose decorated class attribute is reachable through the
 # runtime dispatch hooks (repr/str/len/hash/comparisons/truth). Each one gets a
@@ -945,6 +974,8 @@ def _json_binding_counts(root) -> dict[str, int]:
 
 class MIRLowerer:
     def __init__(self):
+        self._const_eval_budget = _ConstEvalBudget()
+        self._const_eval_cache: dict[int, tuple[str, Any]] = {}
         self.functions: List[MIRFunction] = []
         self.generators: dict[str, tuple[HIRNode, ...]] = {}
         self.classes: dict[str, set[str]] = {}
@@ -2205,6 +2236,11 @@ class MIRLowerer:
         entry_file: str | None = None,
         module_meta: dict[str, tuple[str, bool]] | None = None,
     ) -> MIRModule:
+        # One budget is shared by prescan and normal lowering. Successful
+        # prescan folds are cached by HIR identity, so normal lowering neither
+        # recomputes nor double-charges their retained values.
+        self._const_eval_budget = _ConstEvalBudget()
+        self._const_eval_cache = {}
         for _root in [hir, *(modules or {}).values()]:
             self._inject_collection_subclass_members(_root)
         self._json_binding_counts = _json_binding_counts(hir)
@@ -4421,31 +4457,271 @@ class MIRLowerer:
         Cubre: constantes, `a ** b`, `a * b`, `a + b`, `a - b`, `a // b`,
         `a << b`, `a | b`, `a & b`, comparaciones (`==`, `!=`, `<`, `<=`, `>`, `>=`,
         `is`, `is not`, `in`, `not in` y alias en español) y unarios (`-`, `+`, `~`, `not`).
+        Los limites de recursos lanzan MIRLoweringError antes de ejecutar la
+        operacion que los excederia.
         """
         _FAIL = object()
+        _BUDGET = object()
+        cache_key = id(node)
+        cached = self._const_eval_cache.get(cache_key)
+        if cached is not None:
+            state, value = cached
+            if state == "budget":
+                raise MIRLoweringError(
+                    "constant default expression exceeds compile-time evaluation budget"
+                )
+            return (state == "ok"), value
 
-        def _eval(n: Any) -> Any:
+        budget = self._const_eval_budget
+        if (
+            budget.nodes_left <= 0
+            or budget.operations_left <= 0
+            or budget.retained_bytes_left <= 0
+            or budget.elapsed_ns_left <= 0
+        ):
+            self._const_eval_cache[cache_key] = ("budget", None)
+            raise MIRLoweringError(
+                "constant default expression exceeds compile-time evaluation budget"
+            )
+
+        started_ns = time.monotonic_ns()
+        nodes_used = 0
+        operations_used = 0
+        work_bytes = 0
+
+        def _within_time() -> bool:
+            elapsed = time.monotonic_ns() - started_ns
+            return (
+                elapsed <= _CONST_EVAL_MAX_ELAPSED_NS
+                and elapsed <= budget.elapsed_ns_left
+            )
+
+        def _visit(depth: int) -> bool:
+            nonlocal nodes_used
+            if (
+                depth > _CONST_EVAL_MAX_DEPTH
+                or nodes_used >= _CONST_EVAL_MAX_NODES
+                or budget.nodes_left <= 0
+                or not _within_time()
+            ):
+                return False
+            nodes_used += 1
+            budget.nodes_left -= 1
+            return True
+
+        def _spend_operation() -> bool:
+            nonlocal operations_used
+            if (
+                operations_used >= _CONST_EVAL_MAX_OPERATIONS
+                or budget.operations_left <= 0
+                or not _within_time()
+            ):
+                return False
+            operations_used += 1
+            budget.operations_left -= 1
+            return True
+
+        def _value_cost(value: Any) -> int | None:
+            if value is None or isinstance(value, bool):
+                return 8
+            if isinstance(value, int):
+                bits = value.bit_length()
+                if bits > _CONST_EVAL_MAX_INTEGER_BITS:
+                    return -1
+                decimal_digits = max(1, (bits * 30_103) // 100_000 + 1)
+                return decimal_digits + int(value < 0)
+            if isinstance(value, float):
+                return 32
+            if isinstance(value, complex):
+                return 64
+            if isinstance(value, str):
+                # Six bytes per code point also covers JSON control-character
+                # escapes without allocating an encoded copy.
+                size = len(value) * _CONST_EVAL_STRING_BYTE_FACTOR
+                if size > _CONST_EVAL_MAX_SEQUENCE_BYTES:
+                    return -1
+                return size
+            return None
+
+        def _has_work_room(estimated_bytes: int) -> bool:
+            return (
+                estimated_bytes >= 0
+                and work_bytes + estimated_bytes <= _CONST_EVAL_MAX_WORK_BYTES
+                and estimated_bytes <= budget.retained_bytes_left
+            )
+
+        def _charge_value(value: Any) -> Any:
+            nonlocal work_bytes
+            cost = _value_cost(value)
+            if cost is None:
+                return _FAIL
+            if cost < 0 or not _has_work_room(cost):
+                return _BUDGET
+            work_bytes += cost
+            return value
+
+        def _bounded_decimal(text: str, start: int) -> tuple[int, int] | None:
+            value = 0
+            index = start
+            while index < len(text) and text[index].isdigit():
+                digit = ord(text[index]) - ord("0")
+                if value > (_CONST_EVAL_MAX_SEQUENCE_BYTES - digit) // 10:
+                    return None
+                value = value * 10 + digit
+                index += 1
+            return value, index
+
+        def _percent_format_bound(fmt: str, operand: Any) -> tuple[str, int]:
+            """Bound old-style string formatting without executing widths."""
+            output_bound = len(fmt) * _CONST_EVAL_STRING_BYTE_FACTOR
+            operand_cost = _value_cost(operand)
+            if operand_cost is None:
+                return "fail", 0
+            if operand_cost < 0:
+                return "budget", 0
+            operand_bound = max(
+                operand_cost * 4,
+                _CONST_EVAL_MAX_INTEGER_BITS // 3 + 32,
+                128,
+            )
+            index = 0
+            while index < len(fmt):
+                if fmt[index] != "%":
+                    index += 1
+                    continue
+                index += 1
+                if index < len(fmt) and fmt[index] == "%":
+                    index += 1
+                    continue
+                if index >= len(fmt) or fmt[index] == "(":
+                    # Mapping formats cannot succeed with the scalar constant
+                    # types accepted by this evaluator.
+                    return "fail", 0
+                while index < len(fmt) and fmt[index] in "#0- +":
+                    index += 1
+                if index < len(fmt) and fmt[index] == "*":
+                    return "fail", 0
+                width_result = _bounded_decimal(fmt, index)
+                if width_result is None:
+                    return "budget", 0
+                width, index = width_result
+                precision = 0
+                if index < len(fmt) and fmt[index] == ".":
+                    index += 1
+                    if index < len(fmt) and fmt[index] == "*":
+                        return "fail", 0
+                    precision_result = _bounded_decimal(fmt, index)
+                    if precision_result is None:
+                        return "budget", 0
+                    precision, index = precision_result
+                while index < len(fmt) and fmt[index] in "hlL":
+                    index += 1
+                if index >= len(fmt) or fmt[index] not in "diouxXeEfFgGcrsa%":
+                    return "fail", 0
+                index += 1
+                output_bound += max(width, precision, operand_bound)
+                if output_bound > _CONST_EVAL_MAX_SEQUENCE_BYTES:
+                    return "budget", 0
+            return "ok", output_bound
+
+        def _integer_result_cost(bits: int) -> int | None:
+            if bits > _CONST_EVAL_MAX_INTEGER_BITS:
+                return None
+            return (max(bits, 1) * 30_103) // 100_000 + 2
+
+        def _preflight_binary(op: str, left: Any, right: Any) -> tuple[str, int]:
+            left_int = isinstance(left, (bool, int))
+            right_int = isinstance(right, (bool, int))
+            left_bits = left.bit_length() if left_int else 0
+            right_bits = right.bit_length() if right_int else 0
+
+            if op == "**":
+                if right_int and abs(right) > _CONST_EVAL_MAX_POWER_EXPONENT:
+                    return "budget", 0
+                if left_int and right_int and right >= 0:
+                    result_bits = 1 if abs(left) <= 1 else max(left_bits, 1) * right
+                    cost = _integer_result_cost(result_bits)
+                    return ("ok", cost) if cost is not None else ("budget", 0)
+                return "ok", 64
+            if op == "*":
+                if isinstance(left, str) and right_int:
+                    if abs(right) > _CONST_EVAL_MAX_REPEAT_COUNT:
+                        return "budget", 0
+                    size = len(left) * _CONST_EVAL_STRING_BYTE_FACTOR * max(right, 0)
+                    if size > _CONST_EVAL_MAX_SEQUENCE_BYTES:
+                        return "budget", 0
+                    return "ok", size
+                if left_int and isinstance(right, str):
+                    if abs(left) > _CONST_EVAL_MAX_REPEAT_COUNT:
+                        return "budget", 0
+                    size = len(right) * _CONST_EVAL_STRING_BYTE_FACTOR * max(left, 0)
+                    if size > _CONST_EVAL_MAX_SEQUENCE_BYTES:
+                        return "budget", 0
+                    return "ok", size
+                if left_int and right_int:
+                    cost = _integer_result_cost(max(left_bits, 1) + max(right_bits, 1))
+                    return ("ok", cost) if cost is not None else ("budget", 0)
+                return "ok", 64
+            if op == "+" and isinstance(left, str) and isinstance(right, str):
+                size = (len(left) + len(right)) * _CONST_EVAL_STRING_BYTE_FACTOR
+                if size > _CONST_EVAL_MAX_SEQUENCE_BYTES:
+                    return "budget", 0
+                return "ok", size
+            if op in {"+", "-"} and left_int and right_int:
+                cost = _integer_result_cost(max(left_bits, right_bits) + 1)
+                return ("ok", cost) if cost is not None else ("budget", 0)
+            if op == "%" and isinstance(left, str):
+                return _percent_format_bound(left, right)
+            if op in {"<<", ">>"}:
+                if not (left_int and right_int):
+                    return "fail", 0
+                if right < 0:
+                    return "fail", 0
+                if right > _CONST_EVAL_MAX_SHIFT_COUNT:
+                    return "budget", 0
+                result_bits = left_bits + right if op == "<<" else left_bits
+                cost = _integer_result_cost(result_bits)
+                return ("ok", cost) if cost is not None else ("budget", 0)
+            if op in {"|", "&", "^"}:
+                if not (left_int and right_int):
+                    return "fail", 0
+                cost = _integer_result_cost(max(left_bits, right_bits) + 1)
+                return ("ok", cost) if cost is not None else ("budget", 0)
+            if op == "/" and left_int and right_int:
+                return "ok", 32
+            if op in {"//", "%"} and left_int and right_int:
+                cost = _integer_result_cost(max(left_bits, right_bits) + 1)
+                return ("ok", cost) if cost is not None else ("budget", 0)
+            return "ok", 64
+
+        def _eval(n: Any, depth: int = 0) -> Any:
             if n is None:
                 return _FAIL
+            if not _visit(depth):
+                return _BUDGET
             k = getattr(n, "kind", None)
             if k == HIRKind.CONST:
                 val = getattr(n, "value", None)
                 if isinstance(val, (bool, int, float, str)) or val is None:
-                    return val
+                    return _charge_value(val)
                 return _FAIL
             if k == HIRKind.COMPARE:
-                left_val = _eval(getattr(n, "left", None))
-                if left_val is _FAIL:
-                    return _FAIL
-                comparators = list(getattr(n, "comparators", None) or [])
-                ops = list(getattr(n, "ops", None) or [])
+                left_val = _eval(getattr(n, "left", None), depth + 1)
+                if left_val is _FAIL or left_val is _BUDGET:
+                    return left_val
+                comparators = getattr(n, "comparators", None) or ()
+                ops = getattr(n, "ops", None) or ()
                 if not ops or len(ops) != len(comparators):
                     return _FAIL
+                if len(comparators) > _CONST_EVAL_MAX_NODES - nodes_used:
+                    return _BUDGET
                 curr_left = left_val
                 for op, comp_node in zip(ops, comparators):
-                    right_val = _eval(comp_node)
-                    if right_val is _FAIL:
-                        return _FAIL
+                    right_val = _eval(comp_node, depth + 1)
+                    if right_val is _FAIL or right_val is _BUDGET:
+                        return right_val
+                    if not _spend_operation():
+                        return _BUDGET
                     try:
                         if op in ("==", "es", "is"):
                             cond = (curr_left == right_val)
@@ -4472,80 +4748,130 @@ class MIRLowerer:
                     curr_left = right_val
                 return True
             if k == HIRKind.BINOP:
-                left_val = _eval(getattr(n, "left", None))
-                right_val = _eval(getattr(n, "right", None))
-                if left_val is _FAIL or right_val is _FAIL:
-                    return _FAIL
+                left_val = _eval(getattr(n, "left", None), depth + 1)
+                right_val = _eval(getattr(n, "right", None), depth + 1)
+                if left_val is _FAIL or left_val is _BUDGET:
+                    return left_val
+                if right_val is _FAIL or right_val is _BUDGET:
+                    return right_val
                 op = getattr(n, "op", "")
+                if not _spend_operation():
+                    return _BUDGET
+                preflight, estimated_bytes = _preflight_binary(op, left_val, right_val)
+                if preflight == "budget" or not _has_work_room(estimated_bytes):
+                    return _BUDGET
+                if preflight == "fail":
+                    return _FAIL
                 try:
                     if op == "**":
-                        return left_val ** right_val
-                    if op == "*":
-                        return left_val * right_val
-                    if op == "+":
-                        return left_val + right_val
-                    if op == "-":
-                        return left_val - right_val
-                    if op == "//":
-                        return left_val // right_val
-                    if op == "/":
-                        return left_val / right_val
-                    if op == "%":
-                        return left_val % right_val
-                    if op == "<<":
-                        return left_val << right_val
-                    if op == ">>":
-                        return left_val >> right_val
-                    if op == "|":
-                        return left_val | right_val
-                    if op == "&":
-                        return left_val & right_val
-                    if op == "^":
-                        return left_val ^ right_val
+                        result = left_val ** right_val
+                    elif op == "*":
+                        result = left_val * right_val
+                    elif op == "+":
+                        result = left_val + right_val
+                    elif op == "-":
+                        result = left_val - right_val
+                    elif op == "//":
+                        result = left_val // right_val
+                    elif op == "/":
+                        result = left_val / right_val
+                    elif op == "%":
+                        result = left_val % right_val
+                    elif op == "<<":
+                        result = left_val << right_val
+                    elif op == ">>":
+                        result = left_val >> right_val
+                    elif op == "|":
+                        result = left_val | right_val
+                    elif op == "&":
+                        result = left_val & right_val
+                    elif op == "^":
+                        result = left_val ^ right_val
+                    else:
+                        return _FAIL
                 except Exception:
                     return _FAIL
-                return _FAIL
+                return _charge_value(result)
             if k == HIRKind.UNOP:
-                operand = _eval(getattr(n, "operand", None))
-                if operand is _FAIL:
-                    return _FAIL
+                operand = _eval(getattr(n, "operand", None), depth + 1)
+                if operand is _FAIL or operand is _BUDGET:
+                    return operand
                 op = getattr(n, "op", "")
+                if not _spend_operation():
+                    return _BUDGET
+                if isinstance(operand, int) and op == "~":
+                    estimated = _integer_result_cost(operand.bit_length() + 1)
+                    if estimated is None or not _has_work_room(estimated):
+                        return _BUDGET
                 try:
                     if op == "-":
-                        return -operand
-                    if op == "+":
-                        return operand
-                    if op == "~":
-                        return ~operand
-                    if op in ("not", "no"):
+                        result = -operand
+                    elif op == "+":
+                        result = operand
+                    elif op == "~":
+                        result = ~operand
+                    elif op in ("not", "no"):
                         return not operand
+                    else:
+                        return _FAIL
                 except Exception:
                     return _FAIL
-                return _FAIL
+                return _charge_value(result)
             if k == HIRKind.BOOL_OP:
                 op = getattr(n, "op", "")
-                values = list(getattr(n, "values", None) or [])
+                values = getattr(n, "values", None) or ()
                 if not values:
                     return _FAIL
-                res = _eval(values[0])
-                if res is _FAIL:
-                    return _FAIL
+                if len(values) > _CONST_EVAL_MAX_NODES - nodes_used:
+                    return _BUDGET
+                res = _eval(values[0], depth + 1)
+                if res is _FAIL or res is _BUDGET:
+                    return res
                 for v_node in values[1:]:
-                    v = _eval(v_node)
-                    if v is _FAIL:
-                        return _FAIL
+                    if not _spend_operation():
+                        return _BUDGET
+                    value = _eval(v_node, depth + 1)
+                    if value is _FAIL or value is _BUDGET:
+                        return value
                     if op in ("and", "y"):
-                        res = res and v
+                        res = res and value
                     elif op in ("or", "o"):
-                        res = res or v
+                        res = res or value
                     else:
                         return _FAIL
                 return res
             return _FAIL
 
-        res = _eval(node)
+        try:
+            res = _eval(node)
+        except Exception:
+            res = _FAIL
+        elapsed_ns = time.monotonic_ns() - started_ns
+        budget.elapsed_ns_left = max(0, budget.elapsed_ns_left - elapsed_ns)
+        if (
+            res is _BUDGET
+            or elapsed_ns > _CONST_EVAL_MAX_ELAPSED_NS
+            or budget.elapsed_ns_left <= 0
+        ):
+            self._const_eval_cache[cache_key] = ("budget", None)
+            raise MIRLoweringError(
+                "constant default expression exceeds compile-time evaluation budget"
+            )
         if res is _FAIL:
+            self._const_eval_cache[cache_key] = ("fail", None)
             return False, None
+        retained_cost = _value_cost(res)
+        if (
+            retained_cost is None
+            or retained_cost < 0
+            or retained_cost > budget.retained_bytes_left
+        ):
+            self._const_eval_cache[cache_key] = ("budget", None)
+            raise MIRLoweringError(
+                "constant default expression exceeds compile-time evaluation budget"
+            )
+        budget.retained_bytes_left -= retained_cost
+        self._const_eval_cache[cache_key] = ("ok", res)
         return True, res
 
     def _prescan_module_signatures(self, module_body: list, name_prefix: str = "") -> None:
